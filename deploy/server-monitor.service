@@ -1,0 +1,27 @@
+[Unit]
+Description=Standalone Linux Server Monitor
+After=network.target
+
+[Service]
+Type=simple
+User=server-monitor
+Group=server-monitor
+SupplementaryGroups=adm
+EnvironmentFile=/etc/server-monitor.env
+ExecStart=/usr/local/bin/server-monitor
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=false
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ReadWritePaths=/var/lib/server-monitor /etc/ufw
+
+[Install]
+WantedBy=multi-user.target

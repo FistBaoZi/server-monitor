@@ -1,0 +1,793 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed web/*
+var webFiles embed.FS
+
+const (
+	sessionCookie = "server_monitor_session"
+	sessionTTL    = 12 * time.Hour
+)
+
+type config struct {
+	address       string
+	username      string
+	passwordHash  [32]byte
+	secureCookie  bool
+	trustedProxy  []netip.Prefix
+	ufwHelper     string
+	dataDirectory string
+}
+
+type webSession struct {
+	csrf      string
+	expiresAt time.Time
+	clientIP  netip.Addr
+}
+
+type loginFailure struct {
+	count     int
+	blockedTo time.Time
+	updatedAt time.Time
+}
+
+type app struct {
+	cfg              config
+	sessions         map[string]webSession
+	failures         map[string]loginFailure
+	protectedClients map[netip.Addr]time.Time
+	mu               sync.Mutex
+	firewallMu       sync.Mutex
+	autoBlock        bool
+	autoCheck        time.Time
+	autoRunning      bool
+	autoCursor       string
+	autoMessage      string
+	autoError        string
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--update-helper" {
+		if err := runUpdateHelper(os.Args[2:]); err != nil {
+			log.Printf("服务器监控在线更新失败：%v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	a := &app{cfg: cfg, sessions: map[string]webSession{}, failures: map[string]loginFailure{}, protectedClients: loadProtectedClients(cfg.dataDirectory)}
+	a.autoBlock = loadAutoBlock(cfg.dataDirectory)
+	if a.autoBlock {
+		a.autoMessage = "后台封禁已开启，正在等待管理员登录后检查。"
+	} else {
+		a.autoMessage = "自动封禁已关闭。"
+	}
+	go a.autoBlockLoop()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/", a.api)
+	web, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		log.Fatal(err)
+	}
+	mux.Handle("/", staticHandler(web))
+	server := &http.Server{
+		Addr: cfg.address, Handler: securityHeaders(mux), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 15 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 60 * time.Second,
+		MaxHeaderBytes: 1 << 20,
+	}
+	log.Printf("服务器监控已启动，监听地址 %s", cfg.address)
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+
+func loadConfig() (config, error) {
+	c := config{
+		address:       env("MONITOR_ADDR", "127.0.0.1:28081"),
+		username:      env("MONITOR_USER", "admin"),
+		secureCookie:  envBool("MONITOR_COOKIE_SECURE", true),
+		ufwHelper:     env("MONITOR_UFW_HELPER", "/usr/local/sbin/monitor-ufw"),
+		dataDirectory: env("MONITOR_DATA_DIR", "/var/lib/server-monitor"),
+	}
+	password := os.Getenv("MONITOR_PASSWORD")
+	if len(password) < 16 {
+		return c, errors.New("MONITOR_PASSWORD 必须至少有 16 个字符。请先在服务端环境变量中设置强密码。")
+	}
+	c.passwordHash = sha256.Sum256([]byte(password))
+	if c.username == "" || len(c.username) > 128 {
+		return c, errors.New("MONITOR_USER 不能为空，长度不能超过 128 个字符。")
+	}
+	for _, item := range strings.Split(os.Getenv("MONITOR_TRUSTED_PROXIES"), ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(item)
+		if err != nil {
+			return c, errors.New("MONITOR_TRUSTED_PROXIES 中存在无效 CIDR")
+		}
+		c.trustedProxy = append(c.trustedProxy, p.Masked())
+	}
+	return c, nil
+}
+
+func env(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	value := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if value == "" {
+		return fallback
+	}
+	return value == "1" || value == "true" || value == "yes" || value == "on"
+}
+
+func staticHandler(web fs.FS) http.Handler {
+	files := http.FileServer(http.FS(web))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(filepath.ToSlash(r.URL.Path), "/")
+		if path == "" || path == "index.html" {
+			path = "index.html"
+		}
+		if f, err := web.Open(path); err == nil {
+			f.Close()
+			files.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(path, "api/") || strings.Contains(filepath.Base(path), ".") {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeFileFS(w, r, web, "index.html")
+	})
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *app) api(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/session" && r.Method == http.MethodGet {
+		s, ok := a.session(r)
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "username": a.cfg.username})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf": s.csrf, "username": a.cfg.username})
+		return
+	}
+	if r.URL.Path == "/api/login" && r.Method == http.MethodPost {
+		a.login(w, r)
+		return
+	}
+	if r.URL.Path == "/api/logout" && r.Method == http.MethodPost {
+		if _, ok := a.requireSession(w, r, true); !ok {
+			return
+		}
+		a.logout(w, r)
+		return
+	}
+	_, ok := a.requireSession(w, r, false)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodGet {
+		if _, ok := a.requireSession(w, r, true); !ok {
+			return
+		}
+	}
+	switch {
+	case r.URL.Path == "/api/metrics" && r.Method == http.MethodGet:
+		result, err := sampleMetrics(r.Context())
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	case r.URL.Path == "/api/boot-history" && r.Method == http.MethodGet:
+		result := collectBootHistory(r.Context())
+		a.mu.Lock()
+		result.AutoBlock = a.autoBlock
+		a.mu.Unlock()
+		writeJSON(w, http.StatusOK, result)
+	case r.URL.Path == "/api/login-history" && r.Method == http.MethodGet:
+		result := collectLoginHistory(r.Context())
+		a.fillAutoBlockStatus(&result)
+		writeJSON(w, http.StatusOK, result)
+	case r.URL.Path == "/api/firewall" && r.Method == http.MethodGet:
+		state := a.firewallStatus(r)
+		writeJSON(w, http.StatusOK, state)
+	case r.URL.Path == "/api/firewall" && r.Method == http.MethodPost:
+		a.changeFirewall(w, r)
+	case r.URL.Path == "/api/auto-block" && r.Method == http.MethodPost:
+		a.changeAutoBlock(w, r)
+	case r.URL.Path == "/api/update/status" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, a.getUpdateState())
+	case r.URL.Path == "/api/update/token" && r.Method == http.MethodPost:
+		a.saveUpdateToken(w, r)
+	case r.URL.Path == "/api/update/token" && r.Method == http.MethodDelete:
+		a.deleteUpdateToken(w, r)
+	case r.URL.Path == "/api/update/check" && r.Method == http.MethodGet:
+		a.checkUpdateHandler(w, r)
+	case r.URL.Path == "/api/update/install" && r.Method == http.MethodPost:
+		a.startUpdateHandler(w, r)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeError(w, http.StatusNotFound, "未找到请求的接口。")
+	}
+}
+
+func (a *app) login(w http.ResponseWriter, r *http.Request) {
+	if !a.sameOrigin(r) {
+		writeError(w, http.StatusForbidden, "请求来源无效。")
+		return
+	}
+	clientIP := a.clientIP(r)
+	ip := clientIP.String()
+	a.mu.Lock()
+	failure := a.failures[ip]
+	if time.Now().Before(failure.blockedTo) {
+		a.mu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "登录尝试过多，请稍后再试。")
+		return
+	}
+	a.mu.Unlock()
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "登录信息无效。")
+		return
+	}
+	got := sha256.Sum256([]byte(body.Password))
+	wantUser, gotUser := []byte(a.cfg.username), []byte(body.Username)
+	usernameOK := len(wantUser) == len(gotUser) && subtle.ConstantTimeCompare(wantUser, gotUser) == 1
+	passwordOK := subtle.ConstantTimeCompare(a.cfg.passwordHash[:], got[:]) == 1
+	if !usernameOK || !passwordOK {
+		a.recordFailure(ip)
+		writeError(w, http.StatusUnauthorized, "用户名或密码不正确。")
+		return
+	}
+	a.mu.Lock()
+	delete(a.failures, ip)
+	a.mu.Unlock()
+	token, err := randomToken(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "无法创建登录会话。")
+		return
+	}
+	csrf, err := randomToken(24)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "无法创建安全令牌。")
+		return
+	}
+	a.firewallMu.Lock()
+	a.mu.Lock()
+	for key, session := range a.sessions {
+		if time.Now().After(session.expiresAt) {
+			delete(a.sessions, key)
+		}
+	}
+	if len(a.sessions) >= 4096 {
+		a.mu.Unlock()
+		a.firewallMu.Unlock()
+		writeError(w, http.StatusServiceUnavailable, "当前登录会话较多，请稍后再试。")
+		return
+	}
+	a.sessions[token] = webSession{csrf: csrf, expiresAt: time.Now().Add(sessionTTL), clientIP: clientIP}
+	a.mu.Unlock()
+	a.rememberProtectedClientLocked(clientIP)
+	a.firewallMu.Unlock()
+	go a.runAutoBlockCheck()
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: a.cfg.secureCookie, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf": csrf, "username": a.cfg.username})
+}
+
+func (a *app) recordFailure(ip string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	if len(a.failures) >= 4096 {
+		for key, old := range a.failures {
+			if now.Sub(old.updatedAt) > 15*time.Minute {
+				delete(a.failures, key)
+			}
+		}
+		if len(a.failures) >= 8192 {
+			for key := range a.failures {
+				delete(a.failures, key)
+				break
+			}
+		}
+	}
+	f := a.failures[ip]
+	if !f.updatedAt.IsZero() && now.Sub(f.updatedAt) > 15*time.Minute || !f.blockedTo.IsZero() && !now.Before(f.blockedTo) {
+		f = loginFailure{}
+	}
+	f.count++
+	f.updatedAt = now
+	if f.count >= 8 {
+		f.blockedTo = now.Add(15 * time.Minute)
+	}
+	a.failures[ip] = f
+}
+
+func (a *app) session(r *http.Request) (webSession, bool) {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil || len(cookie.Value) < 40 {
+		return webSession{}, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.sessions[cookie.Value]
+	if !ok || time.Now().After(s.expiresAt) {
+		delete(a.sessions, cookie.Value)
+		return webSession{}, false
+	}
+	return s, true
+}
+
+func (a *app) requireSession(w http.ResponseWriter, r *http.Request, csrf bool) (webSession, bool) {
+	s, ok := a.session(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "登录状态已失效，请重新登录。")
+		return webSession{}, false
+	}
+	if csrf {
+		provided := r.Header.Get("X-CSRF-Token")
+		good := len(provided) == len(s.csrf) && subtle.ConstantTimeCompare([]byte(provided), []byte(s.csrf)) == 1
+		if !good || !a.sameOrigin(r) {
+			writeError(w, http.StatusForbidden, "安全校验失败，请刷新页面后重试。")
+			return webSession{}, false
+		}
+	}
+	return s, true
+}
+
+func (a *app) sameOrigin(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if a.isTrustedProxy(remoteAddrIP(r.RemoteAddr)) && r.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	return strings.EqualFold(origin, scheme+"://"+r.Host)
+}
+
+func (a *app) logout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookie); err == nil {
+		a.mu.Lock()
+		delete(a.sessions, cookie.Value)
+		a.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, Secure: a.cfg.secureCookie, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *app) isTrustedProxy(ip netip.Addr) bool {
+	for _, p := range a.cfg.trustedProxy {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) clientIP(r *http.Request) netip.Addr {
+	peer := remoteAddrIP(r.RemoteAddr)
+	if !a.isTrustedProxy(peer) {
+		return peer
+	}
+	chain := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	for i := len(chain) - 1; i >= 0; i-- {
+		ip, err := netip.ParseAddr(strings.TrimSpace(chain[i]))
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if !a.isTrustedProxy(ip) {
+			return ip
+		}
+	}
+	return peer
+}
+
+func remoteAddrIP(value string) netip.Addr {
+	host, _, err := net.SplitHostPort(value)
+	if err != nil {
+		host = value
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		return ip.Unmap()
+	}
+	return netip.Addr{}
+}
+
+func (a *app) changeAutoBlock(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "自动封禁设置无效。")
+		return
+	}
+	a.firewallMu.Lock()
+	if err := saveAutoBlock(a.cfg.dataDirectory, body.Enabled); err != nil {
+		a.firewallMu.Unlock()
+		writeError(w, http.StatusInternalServerError, "设置未能保存到数据目录。")
+		return
+	}
+	a.mu.Lock()
+	a.autoBlock = body.Enabled
+	if body.Enabled {
+		a.autoError = ""
+		a.autoMessage = "自动封禁已开启，后台检查正在运行。"
+	} else {
+		a.autoMessage = "自动封禁已关闭。"
+	}
+	a.mu.Unlock()
+	a.firewallMu.Unlock()
+	if body.Enabled {
+		go a.runAutoBlockCheck()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": body.Enabled, "message": map[bool]string{
+		true: "自动封禁已开启，后台检查正在运行。", false: "自动封禁已关闭。",
+	}[body.Enabled]})
+}
+
+func (a *app) autoBlockLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		a.runAutoBlockCheck()
+		<-ticker.C
+	}
+}
+
+func (a *app) runAutoBlockCheck() {
+	a.mu.Lock()
+	if !a.autoBlock {
+		a.autoMessage = "自动封禁已关闭。"
+		a.mu.Unlock()
+		return
+	}
+	if a.autoRunning {
+		a.mu.Unlock()
+		return
+	}
+	clients := a.activeClientIPsLocked()
+	a.autoRunning = true
+	a.autoCheck = time.Now()
+	a.autoMessage = "后台正在检查 SSH 登录记录和 UFW 状态。"
+	a.autoError = ""
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.autoRunning = false
+		a.autoCheck = time.Now()
+		a.mu.Unlock()
+	}()
+	finish := func(message, failure string) {
+		a.mu.Lock()
+		a.autoMessage = message
+		a.autoError = failure
+		a.autoCheck = time.Now()
+		a.mu.Unlock()
+		if failure != "" {
+			log.Printf("自动封禁检查失败：%s", failure)
+		}
+	}
+	if len(clients) == 0 {
+		finish("等待管理员登录，以保护当前访问地址后开始自动检查。", "")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	history := collectLoginHistory(ctx)
+	if strings.HasPrefix(history.Notice, "无法读取 SSH 系统日志") {
+		finish("无法读取 SSH 登录记录。", history.Notice)
+		return
+	}
+	state := a.firewallStatusFor(clients[0], clients)
+	if !state.Active {
+		message := state.Notice
+		if message == "" {
+			message = "UFW 当前不可用。"
+		}
+		finish("UFW 未就绪，尚未执行自动封禁。", message)
+		return
+	}
+	if state.ServerIP == "" {
+		finish("无法确认服务器地址，已跳过自动封禁。", "服务器当前没有可用的非回环 IP 地址。")
+		return
+	}
+	var eligible []BruteForceSource
+	for _, item := range history.Suspects {
+		if item.AutoEligible {
+			eligible = append(eligible, item)
+		}
+	}
+	if len(eligible) == 0 {
+		finish("近 10 分钟没有达到条件的 IP。失败和无效账号都会计入。", "")
+		return
+	}
+	a.mu.Lock()
+	cursor := a.autoCursor
+	a.mu.Unlock()
+	start := 0
+	for i, item := range eligible {
+		if item.Source == cursor {
+			start = (i + 1) % len(eligible)
+			break
+		}
+	}
+	eligible = append(append([]BruteForceSource(nil), eligible[start:]...), eligible[:start]...)
+	blocked, skipped := 0, 0
+	for i, item := range eligible {
+		a.mu.Lock()
+		enabled := a.autoBlock
+		a.mu.Unlock()
+		if !enabled {
+			finish("自动封禁已关闭。", "")
+			return
+		}
+		if i >= 64 || blocked >= 16 {
+			skipped += len(eligible) - i
+			break
+		}
+		a.mu.Lock()
+		a.autoCursor = item.Source
+		a.mu.Unlock()
+		changed, err := a.blockAutomatically(item.Source, clients)
+		if err != nil {
+			finish("本轮自动封禁中断，部分 IP 可能已经处理。", err.Error())
+			return
+		}
+		if changed {
+			blocked++
+		} else {
+			skipped++
+		}
+	}
+	if skipped > 0 {
+		finish("本轮新增封禁 "+strconv.Itoa(blocked)+" 个，跳过 "+strconv.Itoa(skipped)+" 个。其余符合条件来源会在后续轮次检查。", "")
+		return
+	}
+	finish("本轮已自动封禁 "+strconv.Itoa(blocked)+" 个 IP。", "")
+}
+
+func (a *app) activeClientIPsLocked() []netip.Addr {
+	now := time.Now()
+	var clients []netip.Addr
+	seen := map[netip.Addr]bool{}
+	for ip, lastSeen := range a.protectedClients {
+		if now.Sub(lastSeen) > 90*24*time.Hour {
+			delete(a.protectedClients, ip)
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.IsValid() && !seen[ip] {
+			clients = append(clients, ip)
+			seen[ip] = true
+		}
+	}
+	for token, session := range a.sessions {
+		if now.After(session.expiresAt) {
+			delete(a.sessions, token)
+			continue
+		}
+		ip := session.clientIP.Unmap()
+		if ip.IsValid() && !seen[ip] {
+			clients = append(clients, ip)
+			seen[ip] = true
+		}
+	}
+	return clients
+}
+
+func (a *app) rememberProtectedClient(ip netip.Addr) {
+	a.firewallMu.Lock()
+	defer a.firewallMu.Unlock()
+	a.rememberProtectedClientLocked(ip)
+}
+
+// rememberProtectedClientLocked must be called while firewallMu is held so a
+// concurrent automatic block cannot use a snapshot from before this login.
+func (a *app) rememberProtectedClientLocked(ip netip.Addr) {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return
+	}
+	a.mu.Lock()
+	if a.protectedClients == nil {
+		a.protectedClients = map[netip.Addr]time.Time{}
+	}
+	a.protectedClients[ip] = time.Now()
+	if len(a.protectedClients) > 32 {
+		var oldest netip.Addr
+		var oldestAt time.Time
+		for address, seenAt := range a.protectedClients {
+			if oldestAt.IsZero() || seenAt.Before(oldestAt) {
+				oldest, oldestAt = address, seenAt
+			}
+		}
+		delete(a.protectedClients, oldest)
+	}
+	values := make(map[string]time.Time, len(a.protectedClients))
+	for address, seenAt := range a.protectedClients {
+		values[address.String()] = seenAt
+	}
+	a.mu.Unlock()
+	if err := saveProtectedClients(a.cfg.dataDirectory, values); err != nil {
+		log.Printf("无法保存受保护的管理地址：%v", err)
+	}
+}
+
+func appendUniqueAddrs(values []netip.Addr, more []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]bool, len(values)+len(more))
+	result := make([]netip.Addr, 0, len(values)+len(more))
+	for _, ip := range append(values, more...) {
+		ip = ip.Unmap()
+		if ip.IsValid() && !seen[ip] {
+			seen[ip] = true
+			result = append(result, ip)
+		}
+	}
+	return result
+}
+
+func loadProtectedClients(directory string) map[netip.Addr]time.Time {
+	result := map[netip.Addr]time.Time{}
+	data, err := os.ReadFile(filepath.Join(directory, "protected-clients.json"))
+	if err != nil {
+		return result
+	}
+	var values map[string]time.Time
+	if json.Unmarshal(data, &values) != nil {
+		return result
+	}
+	now := time.Now()
+	for value, seenAt := range values {
+		ip, err := netip.ParseAddr(value)
+		if err == nil && ip.Zone() == "" && !seenAt.After(now.Add(5*time.Minute)) && now.Sub(seenAt) <= 90*24*time.Hour {
+			result[ip.Unmap()] = seenAt
+		}
+	}
+	return result
+}
+
+func saveProtectedClients(directory string, values map[string]time.Time) error {
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(directory, "protected-clients.json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (a *app) fillAutoBlockStatus(history *LoginHistory) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	history.AutoBlock = a.autoBlock
+	history.AutoBlockCheckedAt = ""
+	if !a.autoCheck.IsZero() {
+		history.AutoBlockCheckedAt = a.autoCheck.In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05")
+	}
+	history.AutoBlockMessage = a.autoMessage
+	history.AutoBlockError = a.autoError
+}
+
+func randomToken(size int) (string, error) {
+	b := make([]byte, size)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(target)
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func loadAutoBlock(directory string) bool {
+	data, err := os.ReadFile(filepath.Join(directory, "auto-block.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		return false
+	}
+	var value struct {
+		Enabled bool `json:"enabled"`
+	}
+	if json.Unmarshal(data, &value) != nil {
+		return false
+	}
+	return value.Enabled
+}
+
+func saveAutoBlock(directory string, enabled bool) error {
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(struct {
+		Enabled bool `json:"enabled"`
+	}{enabled})
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(directory, "auto-block.json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

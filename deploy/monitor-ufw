@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly UFW=/usr/sbin/ufw
+readonly MARKER=monitor-web-block
+
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+
+if [[ ! -x "$UFW" ]]; then
+  fail 'ufw is not installed at /usr/sbin/ufw'
+fi
+
+mode=${1:-}
+if [[ "$mode" == 'status' && $# -eq 1 ]]; then
+  exec "$UFW" status
+fi
+
+if [[ $# -ne 2 || ( "$mode" != 'block' && "$mode" != 'unblock' ) ]]; then
+  fail 'usage: monitor-ufw status | block IP | unblock IP'
+fi
+ip=$2
+
+/usr/bin/python3 - "$ip" <<'PY'
+import ipaddress
+import sys
+try:
+    address = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    raise SystemExit(2)
+if (not address.is_global and not address.is_private) or address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified:
+    raise SystemExit(2)
+PY
+
+status=$("$UFW" status)
+[[ "$status" == 'Status: active'* ]] || fail 'UFW is not active'
+
+if [[ "$mode" == 'block' ]]; then
+  "$UFW" prepend deny in from "$ip" to any comment "$MARKER"
+  exit 0
+fi
+
+found=0
+while IFS= read -r line; do
+  body=${line%%#*}
+  comment=${line#*#}
+  body=${body//(v6)/}
+  read -r destination action direction source extra <<< "$body"
+  if [[ "$destination" == 'Anywhere' && "$action" == 'DENY' && "$direction" == 'IN' && "$source" == "$ip" && "$comment" == *"$MARKER"* ]]; then
+    ((found+=1))
+  fi
+done <<< "$status"
+[[ "$found" -eq 1 ]] || fail 'managed UFW rule not found or ambiguous'
+"$UFW" delete deny in from "$ip" to any comment "$MARKER"

@@ -1,0 +1,7 @@
+/dist/
+/server-monitor-linux-*.tar.gz
+/server-monitor-SHA256SUMS.txt
+/SHA256SUMS.txt
+*.test
+*.out
+.env

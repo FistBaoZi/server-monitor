@@ -1,0 +1,89 @@
+name: Build and publish latest release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: server-monitor-latest-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Test, build, and publish
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests and vet
+        run: |
+          go test -count=1 ./...
+          go vet ./...
+
+      - name: Build Linux packages
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.appBuild=${BUILD_NUMBER}" \
+              -o "dist/server-monitor-linux-${arch}" .
+
+            stage="$(mktemp -d)"
+            mkdir -p "$stage/server-monitor/dist"
+            cp -a deploy "$stage/server-monitor/deploy"
+            cp README.md "$stage/server-monitor/README.md"
+            cp "dist/server-monitor-linux-${arch}" \
+              "$stage/server-monitor/dist/server-monitor-linux-${arch}"
+            tar -C "$stage" -czf "server-monitor-linux-${arch}.tar.gz" server-monitor
+            rm -rf "$stage"
+          done
+          sha256sum server-monitor-linux-amd64.tar.gz \
+            server-monitor-linux-arm64.tar.gz > SHA256SUMS.txt
+
+      - name: Move the fixed latest tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/main" --jq .commit.sha)"
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "main has advanced, skipping this older build."
+            exit 0
+          fi
+          git tag -f latest "$GITHUB_SHA"
+          git push --force origin refs/tags/latest
+
+      - name: Create or update the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Latest build ${GITHUB_RUN_NUMBER}"
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --verify-tag --title "Publishing build ${GITHUB_RUN_NUMBER}" \
+              --notes "Release assets are being uploaded." --latest
+          fi
+          gh release upload latest \
+            server-monitor-linux-amd64.tar.gz \
+            server-monitor-linux-arm64.tar.gz \
+            SHA256SUMS.txt --clobber
+          notes=$(printf 'Automatically built from main at %s.\n\n<!-- server-monitor updater\nbuild=%s\n-->' \
+            "$GITHUB_SHA" "$GITHUB_RUN_NUMBER")
+          gh release edit latest --title "$title" \
+            --notes "$notes" --latest
+          gh release edit latest --latest
