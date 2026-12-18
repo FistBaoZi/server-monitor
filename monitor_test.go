@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -22,6 +23,43 @@ import (
 	"testing"
 	"time"
 )
+
+func TestUIAfterUpgrade(t *testing.T) {
+	web, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previous string
+	for _, build := range []string{"11", "12"} {
+		ui, err := staticHandler(web, build)
+		if err != nil {
+			t.Fatal(err)
+		}
+		get := func(path string, want int) string {
+			t.Helper()
+			w := httptest.NewRecorder()
+			ui.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+			if w.Code != want || want == 200 && w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("GET %s: status %d, cache policy %q", path, w.Code, w.Header().Get("Cache-Control"))
+			}
+			return w.Body.String()
+		}
+		index := get("/", 200)
+		if index == previous || get("/index.html", 200) != index || get("/console", 200) != index {
+			t.Fatal("entry pages do not reference the current release")
+		}
+		previous = index
+		for _, name := range []string{"app.js", "style.css"} {
+			path := "/assets/" + build + "/" + name
+			asset, err := fs.ReadFile(web, name)
+			if err != nil || !strings.Contains(index, `"`+path+`"`) || get(path, 200) != string(asset) || get("/"+name, 200) != string(asset) {
+				t.Fatalf("entry page must load the embedded %s from its versioned URL and keep old links usable", name)
+			}
+		}
+		get("/assets/"+build+"/missing.js", 404)
+		get("/api/unknown", 404)
+	}
+}
 
 func TestParseLoginAttemptsDeduplicatesInvalidUserPrefix(t *testing.T) {
 	input := strings.Join([]string{

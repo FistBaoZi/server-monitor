@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io/fs"
 	"log"
 	"net"
@@ -102,7 +104,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	mux.Handle("/", staticHandler(web))
+	ui, err := staticHandler(web, appBuild)
+	if err != nil {
+		log.Fatal(err)
+	}
+	mux.Handle("/", ui)
 	server := &http.Server{
 		Addr: cfg.address, Handler: securityHeaders(mux), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 60 * time.Second,
@@ -159,24 +165,41 @@ func envBool(key string, fallback bool) bool {
 	return value == "1" || value == "true" || value == "yes" || value == "on"
 }
 
-func staticHandler(web fs.FS) http.Handler {
+func staticHandler(web fs.FS, build string) (http.Handler, error) {
+	t, err := template.ParseFS(web, "index.html")
+	if err != nil {
+		return nil, err
+	}
+	var index bytes.Buffer
+	if err := t.Execute(&index, build); err != nil {
+		return nil, err
+	}
 	files := http.FileServer(http.FS(web))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A distinct path per release also works with proxies that ignore query strings.
+		// Keep old entry pages and unversioned asset URLs usable across upgrades.
+		w.Header().Set("Cache-Control", "no-store")
 		path := strings.TrimPrefix(filepath.ToSlash(r.URL.Path), "/")
-		if path == "" || path == "index.html" {
-			path = "index.html"
-		}
-		if f, err := web.Open(path); err == nil {
-			f.Close()
-			files.ServeHTTP(w, r)
+		if versioned, ok := strings.CutPrefix(path, "assets/"); ok {
+			version, name, _ := strings.Cut(versioned, "/")
+			if _, err := strconv.ParseUint(version, 10, 64); err != nil || (name != "app.js" && name != "style.css") {
+				http.NotFound(w, r)
+				return
+			}
+			http.ServeFileFS(w, r, web, name)
 			return
 		}
-		if strings.HasPrefix(path, "api/") || strings.Contains(filepath.Base(path), ".") {
+		if strings.HasPrefix(path, "api/") {
 			http.NotFound(w, r)
 			return
 		}
-		http.ServeFileFS(w, r, web, "index.html")
-	})
+		if path != "" && path != "index.html" && strings.Contains(filepath.Base(path), ".") {
+			files.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(index.Bytes()))
+	}), nil
 }
 
 func securityHeaders(next http.Handler) http.Handler {

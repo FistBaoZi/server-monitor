@@ -370,7 +370,7 @@
         ? `<div class="update-result available"><div><b>更新任务已启动</b><p>systemd 正在下载、校验并安装构建 ${esc(check.latestBuild)}，服务完成重启后可重新登录确认状态。</p></div><span class="loader"></span></div>`
       : check?.available
         ? `<div class="update-result available"><div><b>发现新构建 ${esc(check.latestBuild)}</b><p>${esc(check.notes || 'GitHub latest Release 已提供当前服务器架构的更新。')}</p></div><button class="primary" data-action="install-update" ${batch ? 'disabled' : ''} data-build="${esc(check.latestBuild)}">安装并重启服务</button></div>`
-      : `<div class="update-result"><b>${check?.latestBuild ? `当前已是最新构建 ${esc(check.currentBuild)}` : `当前构建 ${esc(check?.currentBuild || data.currentBuild || '开发版')}`}</b><p>${esc(check?.notes || '当前没有可用的新构建。')}</p></div>`
+      : `<div class="update-result"><b>${check?.latestBuild ? `当前已是最新构建 ${esc(check.currentBuild)}` : `当前构建 ${esc(check?.currentBuild || data.currentBuild || '开发版')}`}</b><p>${esc(check?.notes || (check?.latestBuild ? '当前没有可用的新构建。' : '点击「检查更新」查询最新构建。'))}</p></div>`
     document.querySelector('#page-content').innerHTML = pageHead('在线更新', '检查并安装 FistBaoZi/server-monitor 公开仓库中的最新构建。') +
       `<section class="panel update-panel"><div class="panel-head"><div><h2>本机更新</h2><p>自动跟随公开仓库的 latest Release，无需配置访问令牌。</p></div><button class="secondary" data-action="check-update" ${batch ? 'disabled' : ''}>${icon('refresh')}检查更新</button></div><div class="panel-body">${result}<p class="update-warning">安装会下载对应服务器架构的程序，校验 GitHub 附件 SHA-256，通过受限系统辅助程序替换文件并重启服务。失败时会尝试回滚。</p></div></section>` +
       batchPanel('update')
