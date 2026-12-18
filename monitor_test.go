@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -199,6 +202,32 @@ func TestUpdateArchiveExtractionRejectsBadELFAndTraversal(t *testing.T) {
 	_, err = extractLinuxBinary(makeArchive("../server-monitor-linux-amd64"), "amd64")
 	if err == nil || !strings.Contains(err.Error(), "路径") {
 		t.Fatalf("path traversal should be rejected, got %v", err)
+	}
+}
+
+func TestPrivateGitHubLatestReleaseIntegration(t *testing.T) {
+	token := os.Getenv("SERVER_MONITOR_TEST_GITHUB_TOKEN")
+	if token == "" {
+		t.Skip("set SERVER_MONITOR_TEST_GITHUB_TOKEN to run the private Release integration test")
+	}
+	if !validGitHubToken(token) {
+		t.Fatal("integration test token has an invalid format")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	state, asset, err := latestPrivateRelease(ctx, token, "0")
+	if err != nil {
+		t.Fatalf("private latest Release check failed: %v", err)
+	}
+	if !state.Available || state.Latest == "" {
+		t.Fatalf("expected a newer private Release, got %#v", state)
+	}
+	archive, err := downloadPrivateReleaseAsset(ctx, token, asset)
+	if err != nil {
+		t.Fatalf("private Release asset download failed: %v", err)
+	}
+	if _, err := extractLinuxBinary(archive, runtime.GOARCH); err != nil {
+		t.Fatalf("private Release package validation failed: %v", err)
 	}
 }
 
