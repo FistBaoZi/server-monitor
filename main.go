@@ -60,6 +60,8 @@ type app struct {
 	whitelistedIPs   map[netip.Addr]bool
 	mu               sync.Mutex
 	firewallMu       sync.Mutex
+	nodeMu           sync.Mutex
+	nodeTransport    http.RoundTripper
 	autoBlock        bool
 	autoCheck        time.Time
 	autoRunning      bool
@@ -206,46 +208,27 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 		a.logout(w, r)
 		return
 	}
-	_, ok := a.requireSession(w, r, false)
-	if !ok {
+	if resource, ok := strings.CutPrefix(r.URL.Path, "/api/node/"); ok {
+		a.serveNodeRead(w, r, resource)
 		return
 	}
-	if r.Method != http.MethodGet {
-		if _, ok := a.requireSession(w, r, true); !ok {
-			return
-		}
+	if _, ok := a.requireSession(w, r, r.Method != http.MethodGet); !ok {
+		return
+	}
+	if r.URL.Path == "/api/nodes" || strings.HasPrefix(r.URL.Path, "/api/nodes/") {
+		a.manageNodes(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && a.readMonitor(w, r, strings.TrimPrefix(r.URL.Path, "/api/")) {
+		return
 	}
 	switch {
-	case r.URL.Path == "/api/metrics" && r.Method == http.MethodGet:
-		result, err := sampleMetrics(r.Context())
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
-	case r.URL.Path == "/api/boot-history" && r.Method == http.MethodGet:
-		result := collectBootHistory(r.Context())
-		a.mu.Lock()
-		result.AutoBlock = a.autoBlock
-		a.mu.Unlock()
-		writeJSON(w, http.StatusOK, result)
-	case r.URL.Path == "/api/login-history" && r.Method == http.MethodGet:
-		result := collectLoginHistory(r.Context())
-		a.fillAutoBlockStatus(&result)
-		writeJSON(w, http.StatusOK, result)
-	case r.URL.Path == "/api/firewall" && r.Method == http.MethodGet:
-		state := a.firewallStatus(r)
-		writeJSON(w, http.StatusOK, state)
 	case r.URL.Path == "/api/firewall" && r.Method == http.MethodPost:
 		a.changeFirewall(w, r)
 	case r.URL.Path == "/api/auto-block" && r.Method == http.MethodPost:
 		a.changeAutoBlock(w, r)
-	case r.URL.Path == "/api/whitelist" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"addresses": a.trustedIPList()})
 	case r.URL.Path == "/api/whitelist" && (r.Method == http.MethodPost || r.Method == http.MethodDelete):
 		a.changeWhitelist(w, r)
-	case r.URL.Path == "/api/update/status" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, a.getUpdateState())
 	case r.URL.Path == "/api/update/check" && r.Method == http.MethodGet:
 		a.checkUpdateHandler(w, r)
 	case r.URL.Path == "/api/update/install" && r.Method == http.MethodPost:
@@ -254,6 +237,40 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST")
 		writeError(w, http.StatusNotFound, "未找到请求的接口。")
 	}
+}
+
+// Only expose local monitoring reads here. Node tokens cannot manage this
+// server or relay requests to its other nodes.
+func (a *app) readMonitor(w http.ResponseWriter, r *http.Request, resource string) bool {
+	switch resource {
+	case "metrics":
+		result, err := sampleMetrics(r.Context())
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return true
+		}
+		writeJSON(w, http.StatusOK, result)
+	case "boot-history":
+		result := collectBootHistory(r.Context())
+		a.mu.Lock()
+		result.AutoBlock = a.autoBlock
+		a.mu.Unlock()
+		writeJSON(w, http.StatusOK, result)
+	case "login-history":
+		result := collectLoginHistory(r.Context())
+		a.fillAutoBlockStatus(&result)
+		writeJSON(w, http.StatusOK, result)
+	case "firewall":
+		state := a.firewallStatus(r)
+		writeJSON(w, http.StatusOK, state)
+	case "whitelist":
+		writeJSON(w, http.StatusOK, trustedIPFile{Addresses: a.trustedIPList()})
+	case "update/status":
+		writeJSON(w, http.StatusOK, a.getUpdateState())
+	default:
+		return false
+	}
+	return true
 }
 
 func (a *app) login(w http.ResponseWriter, r *http.Request) {

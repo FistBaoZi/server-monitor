@@ -1,6 +1,16 @@
 (() => {
   const state = { csrf: '', tab: 'live', metrics: null, boot: null, login: null, firewall: null, update: null, updateCheck: null, whitelist: [],
-    filter: '全部', query: '', suspectView: false, busy: false, lastUpdate: '', autoBlock: false }
+    filter: '全部', query: '', suspectView: false, busy: false, lastUpdate: '', autoBlock: false,
+    nodeId: 'local', local: null, nodes: [] }
+  let page = new AbortController()
+  const remote = () => state.nodeId !== 'local'
+  const selectedNode = () => remote() ? state.nodes.find(n => n.id === state.nodeId) : state.local
+  const resetFilters = () => Object.assign(state, { filter: '全部', query: '', suspectView: false })
+  function clearData() {
+    Object.assign(state, { metrics: null, boot: null, login: null, firewall: null, whitelist: [],
+      update: null, updateCheck: null, lastUpdate: '', autoBlock: false })
+    resetFilters()
+  }
   const app = document.querySelector('#app')
   const toastNode = document.querySelector('#toast')
   let toastTimer = 0
@@ -8,6 +18,9 @@
   let loginTimer = 0
   const icon = name => {
     const paths = {
+      nodes: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6m-6 11h6"/>',
+      plus: '<path d="M12 5v14M5 12h14"/>',
+      chevron: '<path d="m6 9 6 6 6-6"/>',
       shield: '<path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/>',
       gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><path d="M12 2v2"/>',
       cpu: '<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 1v4m6-4v4M9 19v4m6-4v4M1 9h4m-4 6h4m14-6h4m-4 6h4"/>',
@@ -42,11 +55,17 @@
   const percent = usage => usage?.total > 0 ? Math.min(100, Math.max(0, usage.used * 100 / usage.total)) : 0
   const fmtPct = n => `${Number(n || 0).toFixed(1)}%`
   async function request(path, options = {}) {
+    const signal = page.signal
+    if (remote() && !path.startsWith('/api/nodes') && !['/api/session', '/api/login', '/api/logout'].includes(path)) {
+      if (options.method && options.method !== 'GET') throw new Error('远程节点仅支持查看。')
+      path = `/api/nodes/${encodeURIComponent(state.nodeId)}/${path.slice('/api/'.length)}`
+    }
     const headers = new Headers(options.headers || {})
     if (options.body) headers.set('Content-Type', 'application/json')
     if (options.method && options.method !== 'GET' && state.csrf) headers.set('X-CSRF-Token', state.csrf)
-    const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...options, headers })
+    const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...options, headers, signal })
     const body = await response.json().catch(() => ({}))
+    signal.throwIfAborted()
     if (response.status === 401 && path !== '/api/login') {
       state.csrf = ''
       renderSignIn('登录状态已失效，请重新登录。')
@@ -63,6 +82,11 @@
     toastTimer = setTimeout(() => toastNode.classList.remove('show'), 3300)
   }
   function renderSignIn(error = '', username = 'admin') {
+    page.abort()
+    page = new AbortController()
+    document.querySelectorAll('.confirm-cover, dialog.node-dialog').forEach(el => el.remove())
+    clearData()
+    Object.assign(state, { csrf: '', nodeId: 'local', local: null, nodes: [], busy: false })
     clearInterval(metricsTimer)
     clearInterval(loginTimer)
     app.innerHTML = `<main class="login-page"><form class="login-card" id="login-form" autocomplete="on">
@@ -81,10 +105,7 @@
       button.disabled = true
       try {
         const result = await request('/api/login', { method: 'POST', body: JSON.stringify({ username: form.get('username'), password: form.get('password') }) })
-        state.csrf = result.csrf
-        state.tab = 'live'
-        renderApp()
-        void loadTab()
+        await openConsole(result.csrf)
       } catch (err) {
         renderSignIn(err.message || '登录失败。', form.get('username'))
       }
@@ -97,13 +118,16 @@
     app.innerHTML = `<div class="app-shell"><aside class="sidebar">
       <div class="side-brand"><div class="brand-mark">${icon('shield')}</div><div><b>烟神殿 · 服务器监控</b><small>SERVER MONITOR</small></div></div>
       <div class="nav-caption">监控面板</div><nav class="nav" aria-label="监控页面">
-        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('firewall', 'UFW 管理', 'firewall')}${navButton('update', '在线更新', 'update')}
-      </nav><div class="side-bottom"><div class="host-card"><div class="host-label"><i></i>当前监控主机</div><code class="host-name">${esc(state.metrics?.host || state.boot?.host || state.login?.host || state.firewall?.host || '正在读取主机信息')}</code></div><div class="side-footer"><span>本机 Linux · UTC+8</span><button data-action="logout">退出登录</button></div></div>
-    </aside><main class="main"><header class="topbar"><div class="crumb">监控 / <b>${tabTitle()}</b></div><div class="top-actions"><span class="server-chip"><i class="dot"></i>${esc(state.metrics?.host || state.boot?.host || state.login?.host || 'Linux 主机')}</span><button class="icon-button" data-action="refresh" title="刷新">${icon('refresh')}</button></div></header>
+        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('firewall', 'UFW 管理', 'firewall')}${navButton('update', '在线更新', 'update')}${navButton('nodes', '节点管理', 'nodes')}
+      </nav><div class="side-bottom"><div class="host-card"><div class="host-label"><i></i>${remote() ? '远程主机 · 只读' : '当前监控主机'}</div><code class="host-name"></code></div><div class="side-footer"><span>Linux · UTC+8</span><button data-action="logout">退出登录</button></div></div>
+    </aside><main class="main"><header class="topbar"><div class="crumb">监控 / <b>${tabTitle()}</b></div><div class="top-actions">
+      <div id="node-picker"></div><button class="icon-button" data-action="refresh" aria-label="刷新" title="刷新">${icon('refresh')}</button>
+      <button class="icon-button mobile-logout" data-action="logout" aria-label="退出登录">${icon('logout')}</button></div></header>
       <section id="page-content">${loadingView()}</section>
     </main></div>`
+    renderAppChrome()
   }
-  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', firewall: 'UFW 管理', update: '在线更新' })[state.tab] }
+  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', firewall: 'UFW 管理', update: '在线更新', nodes: '节点管理' })[state.tab] }
   function pageHead(title, desc, extra = '') {
     return `<div class="page-head"><div><h1>${title}</h1><p>${desc}</p></div><div class="updated">${icon('clock')}北京时间 ${esc(state.lastUpdate || '—')} 更新</div></div>${extra}`
   }
@@ -134,13 +158,16 @@
   function renderError(message) { document.querySelector('#page-content').innerHTML = pageHead(tabTitle(), '读取监控数据时遇到问题。') + `<div class="error-card">${esc(message)}</div>` }
   const bootLabels = { events: '开关机记录', boots: '历次启动的日志范围', previous: '上次启动的末尾日志', kernel: '上次启动的内核异常线索', automatic: 'APT 自动重启设置', upgrades: '自动更新中的重启记录' }
   const bootGuides = { events: 'reboot 表示启动，shutdown 表示关机。仅凭缺少关机记录无法判断重启原因。', boots: '0 表示本次启动，-1 表示上次启动。时间显示为北京时间。', kernel: '关键词线索可辅助排查内存不足、内核故障或过热，请结合重启前后日志判断。', automatic: '配置表示自动重启计划，不代表服务器一定发生过重启。' }
+  function autoControl(enabled) {
+    return remote() ? icon('shield') : `<button class="switch" role="switch" aria-label="自动封禁" aria-checked="${!!enabled}" data-action="auto-block"></button>`
+  }
   function renderBoot() {
     const data = state.boot
     if (!data) return renderError('无法读取系统启动日志。')
     const sections = (data.sections || []).map(section => `<details class="history-section" ${section.key === 'events' ? 'open' : ''}><summary>${esc(bootLabels[section.key] || section.key)}<small>${section.lines?.length ? `${section.lines.length} 行` : section.notice ? '查看提示' : '无记录'}</small></summary>
       ${section.notice ? `<p class="history-notice">${esc(section.notice)}</p>` : ''}${section.lines?.length ? `${bootGuides[section.key] ? `<p class="history-notice" style="color:#82979b">${esc(bootGuides[section.key])}</p>` : ''}<pre>${esc(section.lines.join('\n'))}</pre>` : ''}</details>`).join('')
     document.querySelector('#page-content').innerHTML = pageHead('重启排查', '查看最近开关机记录、上次启动日志和可能的异常线索。') +
-      `<div class="switch-row"><button class="switch" role="switch" aria-checked="${!!data.autoBlock}" data-action="auto-block"></button><div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会封禁。白名单地址会跳过封禁。默认开启。</small></div></div><section class="panel"><div class="panel-head"><div><h2>系统启动记录</h2><p>${esc(data.host)} · 服务器时区 ${esc(data.timezone || '未知')} · 北京时间 UTC+8</p></div></div><div class="panel-body"><div class="boot-times"><div class="boot-time"><small>最近开机时间</small><b>${esc(data.bootTime || '未获取到')}</b></div><div class="boot-time"><small>服务器当前时间</small><b>${esc(data.serverTime || '未获取到')}</b></div></div>${sections}</div></section>`
+      `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会封禁。白名单地址会跳过封禁。默认开启。</small></div></div><section class="panel"><div class="panel-head"><div><h2>系统启动记录</h2><p>${esc(data.host)} · 服务器时区 ${esc(data.timezone || '未知')} · 北京时间 UTC+8</p></div></div><div class="panel-body"><div class="boot-times"><div class="boot-time"><small>最近开机时间</small><b>${esc(data.bootTime || '未获取到')}</b></div><div class="boot-time"><small>服务器当前时间</small><b>${esc(data.serverTime || '未获取到')}</b></div></div>${sections}</div></section>`
   }
   const filters = ['全部', '成功', '失败', '无效账号']
   function attemptMatches(a, query) { return `${a.user} ${a.source}`.toLowerCase().includes(query) }
@@ -151,18 +178,29 @@
     const attempts = data.attempts || []
     const matches = attempts.filter(a => attemptMatches(a, search))
     const trustedIPs = new Set(state.whitelist || [])
-    const successesByIP = new Map()
-    for (const row of attempts) if (row.result === 'accepted') successesByIP.set(row.source, (successesByIP.get(row.source) || 0) + 1)
+    const blocked = new Map((state.firewall?.rules || []).map(rule => [rule.source, rule]))
+    const protectedIPs = new Set(state.firewall?.protectedIPs || [])
+    function ipAction(ip) {
+      if (!ip || ip === '—') return '—'
+      if (blocked.has(ip)) {
+        const note = blocked.get(ip).shadowed ? '已有拒绝规则，可能被前面的放行规则覆盖' : 'UFW 已有此 IP 的拒绝规则'
+        return `<span class="tag failed" title="${note}">已封禁</span>`
+      }
+      if (trustedIPs.has(ip)) return '<span class="tag success">已信任</span>'
+      if (!state.firewall?.active) return '<span class="tag">UFW 不可用</span>'
+      if (protectedIPs.has(ip)) return '<span class="tag">受保护</span>'
+      if (remote()) return '—'
+      return `<button class="inline-action" data-action="block" data-ip="${esc(ip)}">拉黑</button>`
+    }
     const suspects = (data.suspects || []).filter(a => a.source.toLowerCase().includes(search) || a.users?.some(u => u.toLowerCase().includes(search)))
     const displayRows = state.suspectView ? suspects.map(row => {
       const trusted = trustedIPs.has(row.source)
-      const condition = trusted ? '白名单，自动封禁已跳过' : row.autoEligible ? '符合启动及后台自动封禁条件' : '样本内有成功登录或失败峰值不足'
-      return `<tr><td class="mono">${esc(row.source)}${trusted ? '<small class="trusted-label">白名单信任</small>' : ''}</td><td><b>${row.failures}</b> / ${row.peak} 次<small class="suspect-activity">近 10 分钟失败 ${row.recentFailures || 0} · 成功 ${row.recentSuccesses || 0} · ${condition}</small></td><td>${esc((row.users || []).join('、') || '—')}</td><td class="mono">${esc(row.lastTime)}</td><td>${trusted ? '<button class="inline-action" disabled>已信任</button>' : `<button class="inline-action" data-action="block" data-ip="${esc(row.source)}">拉黑</button>`}</td></tr>`
+      const condition = blocked.has(row.source) ? 'UFW 已有拒绝规则' : trusted ? '白名单，自动封禁已跳过' : row.autoEligible ? '符合启动及后台自动封禁条件' : '样本内有成功登录或失败峰值不足'
+      return `<tr><td class="mono">${esc(row.source)}${trusted ? '<small class="trusted-label">白名单信任</small>' : ''}</td><td><b>${row.failures}</b> / ${row.peak} 次<small class="suspect-activity">近 10 分钟失败 ${row.recentFailures || 0} · 成功 ${row.recentSuccesses || 0} · ${condition}</small></td><td>${esc((row.users || []).join('、') || '—')}</td><td class="mono">${esc(row.lastTime)}</td><td>${ipAction(row.source)}</td></tr>`
     }).join('') : matches.filter(a => state.filter === '全部' || (state.filter === '成功' && a.result === 'accepted') || (state.filter === '失败' && a.result === 'failed') || (state.filter === '无效账号' && a.result === 'invalid')).map(row => {
       const tag = row.result === 'accepted' ? '<span class="tag success">成功</span>' : row.result === 'invalid' ? '<span class="tag invalid">无效账号</span>' : '<span class="tag failed">失败</span>'
       const method = ({ password: '密码', publickey: '公钥', pam: 'PAM', 'keyboard-interactive/pam': '交互式 / PAM' })[row.method] || row.method || '—'
-      const trusted = trustedIPs.has(row.source)
-      const action = trusted ? '<button class="inline-action" disabled>已信任</button>' : row.source && row.source !== '—' ? `<button class="inline-action" data-action="block" data-ip="${esc(row.source)}">拉黑</button>` : '—'
+      const action = ipAction(row.source)
       return `<tr><td class="mono">${esc(row.time)}</td><td>${esc(row.user || '—')}</td><td class="mono">${esc(row.source || '—')}</td><td>${esc(method)}</td><td>${tag}</td><td>${action}</td></tr>`
     }).join('')
     const suspectLabel = `疑似来源 ${suspects.length}`
@@ -171,15 +209,18 @@
     const autoStatus = data.autoBlockError
       ? `<p class="auto-status error" role="alert">后台检查失败 ${data.autoBlockCheckedAt ? `· ${esc(data.autoBlockCheckedAt)}` : ''} · ${esc(data.autoBlockError)}</p>`
       : `<p class="auto-status" role="status">${data.autoBlockCheckedAt ? `最近后台检查 ${esc(data.autoBlockCheckedAt)} · ` : ''}${esc(data.autoBlockMessage || '后台每 30 秒检查，无需保持此页面打开。')}</p>`
-    document.querySelector('#page-content').innerHTML = pageHead('SSH 登录', '查看登录尝试和高频失败来源。拉黑会拒绝该 IP 访问服务器的所有入站端口。') +
-      `<div class="switch-row"><button class="switch" role="switch" aria-checked="${!!data.autoBlock}" data-action="auto-block"></button><div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会自动封禁。无效账号也计入失败。白名单地址不会被自动或手动封禁。</small></div></div>${autoStatus}
-      <section class="panel whitelist-panel"><div class="panel-head"><div><h2>可信 IP 白名单</h2><p>添加你常用的 SSH 或管理来源 IP，自动检查和手动拉黑都会跳过这些地址。</p></div><span class="rule-count">${trustedIPs.size} 个地址</span></div><div class="panel-body"><form id="whitelist-form" class="whitelist-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" required><button class="secondary" type="submit">加入白名单</button></form><div class="whitelist-list">${[...trustedIPs].map(ip => `<span class="whitelist-item"><code>${esc(ip)}</code><button type="button" data-action="remove-whitelist" data-ip="${esc(ip)}" aria-label="移除 ${esc(ip)}">移除</button></span>`).join('') || '<small class="whitelist-empty">尚未添加可信地址。建议先加入你的固定管理 IP。</small>'}</div></div></section>
+    const whitelistForm = remote() ? '' : `<form id="whitelist-form" class="whitelist-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" required><button class="secondary" type="submit">加入白名单</button></form>`
+    const addresses = [...trustedIPs].map(ip => `<span class="whitelist-item"><code>${esc(ip)}</code>${remote() ? '' : `<button type="button" data-action="remove-whitelist" data-ip="${esc(ip)}" aria-label="移除 ${esc(ip)}">移除</button>`}</span>`).join('')
+    document.querySelector('#page-content').innerHTML = pageHead('SSH 登录', remote() ? '查看远程节点的登录尝试、可疑来源和封禁状态。' : '查看登录尝试和高频失败来源。拉黑会拒绝该 IP 访问服务器的所有入站端口。') +
+      `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会自动封禁。无效账号也计入失败。白名单地址不会被自动或手动封禁。</small></div></div>${autoStatus}
+      <section class="panel whitelist-panel"><div class="panel-head"><div><h2>可信 IP 白名单</h2><p>自动检查和手动拉黑都会跳过这些地址。</p></div><span class="rule-count">${trustedIPs.size} 个地址</span></div><div class="panel-body">${whitelistForm}<div class="whitelist-list">${addresses || '<small class="whitelist-empty">尚未添加可信地址。</small>'}</div></div></section>
+      ${state.firewall?.notice ? `<p class="history-notice">${esc(state.firewall.notice)}</p>` : ''}
       ${data.notice ? `<p class="history-notice">${esc(data.notice)}</p>` : ''}<div class="toolbar"><div class="segmented">${filters.map(name => `<button data-filter="${name}" class="${!state.suspectView && state.filter === name ? 'active' : ''}">${name}</button>`).join('')}<button data-action="suspects" class="${state.suspectView ? 'active' : ''}">${suspectLabel}</button></div><input class="search-input" type="search" aria-label="搜索用户名或 IP" placeholder="搜索账号或 IP" value="${esc(state.query)}"></div>
       <div class="section-title" style="margin-top:0"><small>${sourceText}${state.suspectView ? '疑似项按日志样本中任意 10 分钟失败峰值统计。' : '最多显示最近 200 次登录尝试。失败包括无效账号。'}</small><small>${rowCount} 条</small></div>
       <div class="table-wrap"><table class="data-table"><thead><tr>${state.suspectView ? '<th>来源 IP</th><th>失败总数 / 10 分钟峰值</th><th>尝试账号</th><th>最近失败（北京时间）</th><th>操作</th>' : '<th>登录时间（北京时间）</th><th>账号</th><th>来源 IP</th><th>认证方式</th><th>结果</th><th>操作</th>'}</tr></thead><tbody>${displayRows || `<tr><td class="table-empty" colspan="6">${state.suspectView ? '近期没有达到标记条件的来源。' : '没有符合条件的 SSH 登录记录。'}</td></tr>`}</tbody></table></div>`
     const input = document.querySelector('.search-input')
     input.addEventListener('input', event => { state.query = event.target.value; renderLoginHistory(); const next = document.querySelector('.search-input'); next.focus(); next.setSelectionRange(next.value.length, next.value.length) })
-    document.querySelector('#whitelist-form').addEventListener('submit', async event => {
+    document.querySelector('#whitelist-form')?.addEventListener('submit', async event => {
       event.preventDefault()
       const form = new FormData(event.currentTarget)
       const button = event.currentTarget.querySelector('button')
@@ -188,8 +229,8 @@
         const result = await request('/api/whitelist', { method: 'POST', body: JSON.stringify({ ip: form.get('ip') }) })
         state.whitelist = result.addresses || []
         toast(result.message || 'IP 已加入白名单')
-        renderLoginHistory()
-      } catch (err) { toast(err.message, true); button.disabled = false }
+        await loadTab(true)
+      } catch (err) { if (err.name === 'AbortError' || !state.csrf) return; toast(err.message, true); button.disabled = false }
     })
   }
   function renderFirewall() {
@@ -197,16 +238,16 @@
     if (!data) return renderError('无法读取 UFW 状态。')
     const active = !!data.active
     const rules = data.rules || []
-    const rows = rules.map(rule => `<tr><td class="mono">${esc(rule.source)}</td><td>${rule.managed ? '<span class="tag invalid">监控应用</span>' : '<span class="tag">外部规则</span>'}</td><td>${rule.shadowed ? '<span class="tag invalid">可能被放行规则覆盖</span>' : '<span class="tag success">有效</span>'}</td><td>${rule.managed ? `<button class="inline-action" data-action="unblock" data-ip="${esc(rule.source)}">解除封禁</button>` : '只读'}</td></tr>`).join('')
-    document.querySelector('#page-content').innerHTML = pageHead('UFW 管理', '查看服务器防火墙规则，或管理本工具添加的单 IP 封禁。') +
+    const rows = rules.map(rule => `<tr><td class="mono">${esc(rule.source)}</td><td>${rule.managed ? '<span class="tag invalid">监控应用</span>' : '<span class="tag">外部规则</span>'}</td><td>${rule.shadowed ? '<span class="tag invalid">可能被放行规则覆盖</span>' : '<span class="tag success">有效</span>'}</td><td>${!remote() && rule.managed ? `<button class="inline-action" data-action="unblock" data-ip="${esc(rule.source)}">解除封禁</button>` : '只读'}</td></tr>`).join('')
+    document.querySelector('#page-content').innerHTML = pageHead('UFW 管理', remote() ? '查看远程节点的入站封禁和规则顺序。' : '查看服务器防火墙规则，或管理本工具添加的单 IP 封禁。') +
       `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>UFW ${active ? '已启用' : '不可用'}</b><small>${esc(data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`)}</small></div><span class="rule-count">${rules.length} 条 IP 规则</span></div>
       <section class="panel"><div class="panel-head"><div><h2>单 IP 入站封禁</h2><p>封禁会拒绝目标 IP 访问所有端口和协议，操作前请核对地址。</p></div><button class="secondary" data-action="refresh">${icon('refresh')}刷新</button></div><div class="panel-body">
-      <form class="manual-ban" id="ban-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" ${active ? '' : 'disabled'}><button class="danger-button" type="submit" ${active ? '' : 'disabled'}>添加封禁</button></form>
+      ${remote() ? '' : `<form class="manual-ban" id="ban-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" ${active ? '' : 'disabled'}><button class="danger-button" type="submit" ${active ? '' : 'disabled'}>添加封禁</button></form>`}
       ${active ? '' : `<p class="history-notice">${esc(data.notice || 'UFW 未处于启用状态，写入操作已停用。')}</p>`}
       <div class="table-wrap"><table class="data-table"><thead><tr><th>来源 IP</th><th>规则来源</th><th>规则状态</th><th>操作</th></tr></thead><tbody>${rows || '<tr><td class="table-empty" colspan="4">未发现单 IP 全端口封禁规则。</td></tr>'}</tbody></table></div>
       <details class="history-section" style="margin-top:15px"><summary>UFW 规则原文<small>${data.lines?.length || 0} 行</small></summary><pre>${esc((data.lines || []).join('\n') || '暂无规则输出')}</pre></details>
       </div></section>`
-    document.querySelector('#ban-form').addEventListener('submit', event => {
+    document.querySelector('#ban-form')?.addEventListener('submit', event => {
       event.preventDefault()
       const ip = new FormData(event.currentTarget).get('ip')?.trim()
       if (ip) confirmAction('拉黑此 IP？', `${ip} 将无法访问服务器的全部入站端口和协议。`, '确认拉黑', () => changeFirewall('block', ip))
@@ -214,6 +255,11 @@
   }
   function renderUpdate() {
     const data = state.update || {}
+    if (remote()) {
+      document.querySelector('#page-content').innerHTML = pageHead('在线更新', '远程节点仅提供版本信息。') +
+        `<div class="update-result"><b>当前构建 ${esc(data.currentBuild)}</b><p>如需安装更新，请登录该节点。</p></div>`
+      return
+    }
     const check = state.updateCheck
     const result = check?.error
       ? `<div class="error-card update-result" role="alert">${esc(check.error)}</div>`
@@ -231,6 +277,7 @@
       state.lastUpdate = beijingNow()
       renderUpdate()
     } catch (err) {
+      if (err.name === 'AbortError' || !state.csrf) return
       state.updateCheck = { error: err.message }
       renderUpdate()
     }
@@ -241,13 +288,179 @@
       toast(result.message || '更新任务已启动')
       state.updateCheck = { currentBuild: state.update?.currentBuild, latestBuild: build, pending: true }
       renderUpdate()
-    } catch (err) { toast(err.message, true); void checkForUpdate() }
+    } catch (err) { if (err.name === 'AbortError' || !state.csrf) return; toast(err.message, true); void checkForUpdate() }
   }
   function loadingPanel(message) { document.querySelector('#page-content').innerHTML = pageHead(tabTitle(), '正在查询部署主机。') + `<div class="loading-card">${esc(message)}</div>` }
+  async function openConsole(csrf) {
+    state.csrf = csrf
+    state.tab = 'live'
+    try { await readNodes() } catch (err) {
+      if (!state.csrf) return
+      toast(err.message, true)
+    }
+    renderApp()
+    scheduleTimers()
+    await loadTab(true)
+  }
+  async function readNodes() {
+    const { local, nodes } = await request('/api/nodes')
+    state.local = local
+    state.nodes = nodes || []
+    if (!selectedNode()) {
+      state.nodeId = 'local'
+      clearData()
+    }
+  }
+  function navigate(tab, id = state.nodeId) {
+    page.abort()
+    page = new AbortController()
+    document.querySelectorAll('.confirm-cover, dialog.node-dialog').forEach(el => el.remove())
+    state.busy = false
+    if (id !== state.nodeId) clearData()
+    state.nodeId = id
+    state.tab = tab
+    state.lastUpdate = ''
+    resetFilters()
+    renderApp()
+    void loadTab(true)
+  }
+  function selectNode(id) {
+    if (id !== 'local' && !state.nodes.some(n => n.id === id)) return
+    navigate(state.tab === 'nodes' ? 'live' : state.tab, id)
+  }
+  function renderPicker() {
+    const picker = document.querySelector('#node-picker')
+    if (!picker) return
+    const local = state.local || { id: 'local', name: '本机' }
+    const options = [local, ...state.nodes].map(n =>
+      `<option value="${esc(n.id)}" ${n.id === state.nodeId ? 'selected' : ''}>${esc(n.name)}${n.id === 'local' ? ' · 本机' : ''}</option>`).join('')
+    picker.innerHTML = `<label class="node-select">${icon('nodes')}<select aria-label="切换监控节点">${options}</select>${icon('chevron')}</label>
+      ${remote() ? '<span class="tag invalid">只读</span>' : ''}`
+    picker.querySelector('select').addEventListener('change', event => selectNode(event.target.value))
+  }
+  function renderNodes() {
+    const local = state.local
+    const rows = [local, ...state.nodes].map(node => {
+      const here = node.id === 'local'
+      const current = node.id === state.nodeId
+      return `<div class="node-row" data-id="${esc(node.id)}">
+        <div class="node-symbol">${icon(here ? 'network' : 'nodes')}</div>
+        <div class="node-info"><div><strong>${esc(node.name)}</strong><span class="tag ${here ? 'success' : ''}">${here ? '本机' : '远程'}</span></div>
+        <code>${esc(here ? node.host : node.url)}</code></div>
+        <div class="node-actions">
+        <button class="secondary" data-node-action="view">${current ? '当前节点' : '切换查看'}</button>
+        <button class="secondary" data-node-action="edit">${here ? '重命名' : '编辑'}</button>
+        ${here ? '' : '<button class="danger-button" data-node-action="remove">移除</button>'}</div></div>`
+    }).join('')
+    document.querySelector('#page-content').innerHTML = pageHead('节点管理', '通过右上角切换监控节点。远程节点仅支持查看。') +
+      `<section class="panel node-panel"><div class="panel-head"><div><h2>监控节点 <span class="rule-count">${state.nodes.length + 1}</span></h2>
+      <p>在被监控服务器上生成系统令牌，然后在这里添加节点。</p></div>
+      <button class="primary" data-node-action="add">${icon('plus')}添加节点</button></div>${rows}</section>
+      <section class="panel node-panel"><div class="panel-head"><div><h2>本机系统令牌</h2>
+      <p>供其他服务器读取「${esc(local.name)}」的监控数据。只在需要被其他节点查看时生成。</p></div></div>
+      <div class="node-row"><div class="node-symbol">${icon('lock')}</div><div class="node-info"><strong>${local.tokenEnabled ? '已启用只读访问' : '未生成令牌'}</strong>
+      <small>${local.tokenEnabled ? '重新生成或撤销后，旧令牌会立即失效。' : '生成后仅显示一次，请及时复制。'}</small></div>
+      <div class="node-actions"><button class="secondary" data-node-action="generate">${local.tokenEnabled ? '重新生成' : '生成系统令牌'}</button>
+      ${local.tokenEnabled ? '<button class="danger-button" data-node-action="revoke">撤销</button>' : ''}</div></div></section>`
+  }
+  function nodeDialog(title, body) {
+    const dialog = document.createElement('dialog')
+    dialog.className = 'node-dialog'
+    dialog.setAttribute('aria-labelledby', 'dialog-title')
+    dialog.innerHTML = `<h2 id="dialog-title">${esc(title)}</h2>${body}`
+    document.body.appendChild(dialog)
+    dialog.addEventListener('close', () => dialog.remove(), { once: true })
+    dialog.querySelector('[data-close]').onclick = () => dialog.close()
+    dialog.showModal()
+    return dialog
+  }
+  function editNode(node) {
+    const here = node?.id === 'local'
+    const dialog = nodeDialog(!node ? '添加节点' : here ? '重命名本机' : '编辑节点',
+      `<form autocomplete="off">
+        <div class="field"><label for="node-name">节点名称</label><input id="node-name" name="name" value="${esc(node?.name)}" required autofocus maxlength="40" placeholder="例如 上海主机"></div>
+        ${here ? '' : `<div class="field"><label for="node-url">节点地址</label>
+        <input id="node-url" name="url" type="url" value="${esc(node?.url)}" placeholder="https://monitor.example.com" required ${node ? 'readonly' : ''}></div>
+        <div class="field"><label for="node-token">系统令牌</label>
+        <input id="node-token" name="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="${node ? '留空保留原令牌' : '粘贴远程节点生成的令牌'}" ${node ? '' : 'required'}></div>
+        <p>请先核对服务器的 HTTPS 地址。保存前会向该地址验证新令牌。</p>`}
+        <p role="alert" class="node-error"></p><div class="confirm-actions">
+        <button type="button" class="secondary" data-close>取消</button><button type="submit" class="primary">${node ? '保存' : '验证并添加'}</button></div>
+      </form>`)
+    dialog.querySelector('form').onsubmit = async event => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const fields = new FormData(form)
+      const body = { name: fields.get('name').trim() }
+      if (!node) body.url = fields.get('url').trim()
+      if (fields.get('token')?.trim()) body.token = fields.get('token').trim()
+      const save = form.querySelector('[type=submit]')
+      save.disabled = true
+      save.textContent = '正在保存…'
+      form.querySelector('.node-error').textContent = ''
+      try {
+        await request(node ? '/api/nodes/' + node.id : '/api/nodes', { method: node ? 'PUT' : 'POST', body: JSON.stringify(body) })
+        dialog.close()
+        toast(node ? '节点已保存' : '已连接并添加节点')
+        await loadTab(true)
+      } catch (err) {
+        form.querySelector('.node-error').textContent = err.message
+        save.disabled = false
+        save.textContent = node ? '保存' : '验证并添加'
+      }
+    }
+  }
+  function showToken(token) {
+    const dialog = nodeDialog('本机系统令牌', `<p>仅显示一次。请复制到管理服务器的「添加节点」窗口。</p>
+      <textarea readonly rows="3" aria-label="本机系统令牌" spellcheck="false"></textarea>
+      <div class="confirm-actions"><button class="secondary" data-close>关闭</button><button class="primary" data-copy>复制令牌</button></div>`)
+    const field = dialog.querySelector('textarea')
+    field.value = token
+    dialog.querySelector('[data-copy]').onclick = async event => {
+      const button = event.currentTarget
+      try {
+        await navigator.clipboard.writeText(field.value)
+        button.textContent = '已复制'
+      } catch (_) {
+        field.select()
+        button.textContent = '已选中，请手动复制'
+      }
+    }
+  }
+  async function changeNodeAccess(path, method) {
+    try {
+      const result = await request('/api/nodes/' + path, { method, body: '{}' })
+      if (result.token) showToken(result.token)
+      else toast(path === 'token' ? '系统令牌已撤销' : '节点已移除')
+      await loadTab(true)
+    } catch (err) { if (err.name !== 'AbortError') toast(err.message, true) }
+  }
+  function nodeAction(button) {
+    const id = button.closest('[data-id]')?.dataset.id
+    const node = id === 'local' ? state.local : state.nodes.find(n => n.id === id)
+    switch (button.dataset.nodeAction) {
+      case 'view': return selectNode(id)
+      case 'add': return editNode()
+      case 'edit': return editNode(node)
+      case 'remove': return confirmAction('移除节点？', `从本机列表移除「${node.name}」及其令牌，远端服务将继续运行。`, '移除', () => changeNodeAccess(id, 'DELETE'))
+      case 'generate':
+        if (!state.local.tokenEnabled) {
+          button.disabled = true
+          return changeNodeAccess('token', 'POST').finally(() => { button.disabled = false })
+        }
+        return confirmAction('重新生成本机系统令牌？', '旧令牌将立即失效。请在使用它的管理服务器上更新令牌。', '重新生成', () => changeNodeAccess('token', 'POST'))
+      case 'revoke': return confirmAction('撤销本机系统令牌？', '使用此令牌的服务器将无法再查看本机。', '确认撤销', () => changeNodeAccess('token', 'DELETE'))
+    }
+  }
   async function loadTab(force = false) {
-    if (state.busy) return
+    if (state.busy && !force) return
+    if (state.busy) {
+      page.abort()
+      page = new AbortController()
+    }
+    const signal = page.signal
     state.busy = true
-    if (force || state.tab !== 'live') loadingPanel('正在读取，请稍候…')
+    if (force) loadingPanel('正在读取，请稍候…')
     try {
       if (state.tab === 'live') {
         state.metrics = await request('/api/metrics')
@@ -255,13 +468,19 @@
         renderLive()
       } else if (state.tab === 'boot') {
         state.boot = await request('/api/boot-history')
+        state.autoBlock = state.boot.autoBlock
         state.lastUpdate = beijingNow()
         renderBoot()
       } else if (state.tab === 'login') {
-        const [history, whitelist] = await Promise.all([request('/api/login-history'), request('/api/whitelist')])
+        const [history, whitelist, firewall] = await Promise.all([
+          request('/api/login-history'), request('/api/whitelist'),
+          request('/api/firewall').catch(err => ({ active: false, notice: err.message }))
+        ])
+        if (signal.aborted) return
         state.login = history
         state.whitelist = whitelist.addresses || []
-        state.autoBlock = state.login.autoBlock
+        state.firewall = firewall
+        state.autoBlock = history.autoBlock
         state.lastUpdate = beijingNow()
         renderLoginHistory()
       } else if (state.tab === 'firewall') {
@@ -272,37 +491,44 @@
         state.update = await request('/api/update/status')
         state.lastUpdate = beijingNow()
         renderUpdate()
+      } else if (state.tab === 'nodes') {
+        await readNodes()
+        if (signal.aborted) return
+        state.lastUpdate = beijingNow()
+        renderPicker()
+        renderNodes()
       }
       renderAppChrome()
     } catch (err) {
-      renderError(err.message || '读取失败。')
-      toast(err.message || '读取失败。', true)
-    } finally { state.busy = false }
+      if (!signal.aborted) renderError(err.message || '读取失败。')
+    } finally { if (!signal.aborted) state.busy = false }
   }
   function renderAppChrome() {
-    document.querySelectorAll('.nav button').forEach(button => button.classList.toggle('active', button.dataset.tab === state.tab))
-    document.querySelector('.crumb').innerHTML = `监控 / <b>${tabTitle()}</b>`
-    const host = state.metrics?.host || state.boot?.host || state.login?.host || state.firewall?.host || 'Linux 主机'
-    document.querySelectorAll('.host-name').forEach(node => { node.textContent = host })
-    const chip = document.querySelector('.server-chip')
-    if (chip) chip.innerHTML = `<i class="dot"></i>${esc(host)}`
+    const host = state.metrics?.host || state.boot?.host || state.login?.host || state.firewall?.host
+    const label = document.querySelector('.host-name')
+    label.textContent = host || selectedNode()?.host || selectedNode()?.url || '正在读取主机信息'
+    label.title = label.textContent
+    document.querySelector('.host-label').lastChild.textContent = remote() ? '远程主机 · 只读' : '当前监控主机'
+    if (!document.querySelector('#node-picker select')) renderPicker()
   }
   function beijingNow() { return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(new Date()) }
   function confirmAction(title, detail, label, action) {
+    const signal = page.signal
     const cover = document.createElement('div')
     cover.className = 'confirm-cover'
     cover.innerHTML = `<section class="confirm-card" role="alertdialog" aria-modal="true"><h3>${esc(title)}</h3><p>${esc(detail)}</p><div class="confirm-actions"><button class="secondary" data-confirm="cancel">取消</button><button class="danger-button" data-confirm="ok">${esc(label)}</button></div></section>`
     document.body.appendChild(cover)
-    cover.addEventListener('click', event => { const choice = event.target.closest('[data-confirm]')?.dataset.confirm; if (!choice) return; cover.remove(); if (choice === 'ok') void action() })
+    cover.addEventListener('click', event => { const choice = event.target.closest('[data-confirm]')?.dataset.confirm; if (!choice) return; cover.remove(); if (choice === 'ok' && !signal.aborted) void action() })
   }
   async function changeFirewall(action, ip) {
     try {
       const result = await request('/api/firewall', { method: 'POST', body: JSON.stringify({ action, ip }) })
       state.firewall = result.state || result
       state.lastUpdate = beijingNow()
-      renderFirewall()
+      if (state.tab === 'login') renderLoginHistory()
+      else renderFirewall()
       toast(result.message || (action === 'block' ? `已拉黑 ${ip}` : `已解除 ${ip}`))
-    } catch (err) { toast(err.message, true); await refreshCurrent() }
+    } catch (err) { if (err.name === 'AbortError' || !state.csrf) return; toast(err.message, true); await refreshCurrent() }
   }
   async function changeAutoBlock() {
     try {
@@ -313,18 +539,20 @@
       else if (state.tab === 'boot' && state.boot) { state.boot.autoBlock = result.enabled; renderBoot() }
       scheduleTimers()
       toast(`自动封禁已${result.enabled ? '开启' : '关闭'}`)
-    } catch (err) { toast(err.message, true) }
+    } catch (err) { if (err.name !== 'AbortError' && state.csrf) toast(err.message, true) }
   }
   async function refreshCurrent() { if (!state.busy) await loadTab(true) }
   app.addEventListener('click', event => {
     const tab = event.target.closest('[data-tab]')?.dataset.tab
     if (tab) {
       if (state.tab === tab) return
-      state.tab = tab; state.query = ''; state.suspectView = false; state.filter = '全部'
-      renderApp(); void loadTab(true); return
+      navigate(tab)
+      return
     }
     const filter = event.target.closest('[data-filter]')?.dataset.filter
     if (filter) { state.filter = filter; state.suspectView = false; renderLoginHistory(); return }
+    const nodeButton = event.target.closest('[data-node-action]')
+    if (nodeButton) return nodeAction(nodeButton)
     const actionNode = event.target.closest('[data-action]')
     if (!actionNode) return
     const action = actionNode.dataset.action
@@ -338,8 +566,8 @@
           const result = await request('/api/whitelist', { method: 'DELETE', body: JSON.stringify({ ip }) })
           state.whitelist = result.addresses || []
           toast(result.message || 'IP 已从白名单移除')
-          renderLoginHistory()
-        } catch (err) { toast(err.message, true) }
+          await loadTab(true)
+        } catch (err) { if (err.name !== 'AbortError' && state.csrf) toast(err.message, true) }
       })
     }
     if (action === 'auto-block') void changeAutoBlock()
@@ -357,27 +585,23 @@
   })
   async function logout() {
     try { await request('/api/logout', { method: 'POST', body: '{}' }) } catch (_) {}
-    state.csrf = ''; state.metrics = state.boot = state.login = state.firewall = null
     renderSignIn()
   }
   function scheduleTimers() {
     clearInterval(metricsTimer)
     clearInterval(loginTimer)
     metricsTimer = setInterval(() => { if (!state.busy && !document.hidden && state.tab === 'live') void loadTab() }, 5000)
-    loginTimer = setInterval(() => { if (!state.busy && !document.hidden && state.tab === 'login' && state.autoBlock) void loadTab() }, 30000)
+    loginTimer = setInterval(() => { if (!state.busy && !document.hidden && state.tab === 'login' && !document.activeElement?.matches('input')) void loadTab() }, 30000)
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return
-    if ((state.tab === 'live' || state.tab === 'login' && state.autoBlock) && !state.busy) void loadTab()
+    if (!state.csrf || document.hidden) return
+    if ((state.tab === 'live' || state.tab === 'login' && !document.activeElement?.matches('input')) && !state.busy) void loadTab()
   })
   async function start() {
     try {
       const session = await request('/api/session')
       if (!session.authenticated) { renderSignIn('', session.username || 'admin'); return }
-      state.csrf = session.csrf
-      renderApp()
-      await loadTab(true)
-      scheduleTimers()
+      await openConsole(session.csrf)
     } catch (_) { renderSignIn('无法连接服务器，请刷新页面重试。') }
   }
   start()

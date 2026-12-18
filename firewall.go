@@ -259,7 +259,8 @@ func (a *app) changeFirewall(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, rule := range state.Rules {
 			if rule.Source == ip {
-				writeError(w, http.StatusConflict, "UFW 中已存在该 IP 的拒绝规则。")
+				// The automatic check may have already blocked this IP since the page loaded.
+				writeJSON(w, http.StatusOK, map[string]any{"state": state, "message": ip + " 已封禁"})
 				return
 			}
 		}
