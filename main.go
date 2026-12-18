@@ -80,6 +80,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := discardLegacyUpdateTokens(cfg.dataDirectory); err != nil {
+		log.Printf("无法清理旧的 GitHub 更新令牌文件：%v", err)
+	}
 	a := &app{cfg: cfg, sessions: map[string]webSession{}, failures: map[string]loginFailure{}, protectedClients: loadProtectedClients(cfg.dataDirectory), whitelistedIPs: loadTrustedIPs(cfg.dataDirectory)}
 	a.autoBlock = loadAutoBlock(cfg.dataDirectory)
 	if a.autoBlock {
@@ -243,10 +246,6 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 		a.changeWhitelist(w, r)
 	case r.URL.Path == "/api/update/status" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, a.getUpdateState())
-	case r.URL.Path == "/api/update/token" && r.Method == http.MethodPost:
-		a.saveUpdateToken(w, r)
-	case r.URL.Path == "/api/update/token" && r.Method == http.MethodDelete:
-		a.deleteUpdateToken(w, r)
 	case r.URL.Path == "/api/update/check" && r.Method == http.MethodGet:
 		a.checkUpdateHandler(w, r)
 	case r.URL.Path == "/api/update/install" && r.Method == http.MethodPost:

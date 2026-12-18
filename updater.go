@@ -36,11 +36,10 @@ const (
 var appBuild = "0"
 
 type updateState struct {
-	Configured bool   `json:"configured"`
-	Current    string `json:"currentBuild"`
-	Latest     string `json:"latestBuild,omitempty"`
-	Available  bool   `json:"available"`
-	Notes      string `json:"notes,omitempty"`
+	Current   string `json:"currentBuild"`
+	Latest    string `json:"latestBuild,omitempty"`
+	Available bool   `json:"available"`
+	Notes     string `json:"notes,omitempty"`
 }
 
 type githubRelease struct {
@@ -60,115 +59,23 @@ type githubReleaseAsset struct {
 	Download string `json:"browser_download_url"`
 }
 
-func updateTokenPath(directory string) string {
-	return filepath.Join(directory, "github-token")
+func (a *app) getUpdateState() updateState {
+	return updateState{Current: appBuild}
 }
 
-func validGitHubToken(value string) bool {
-	if len(value) < 30 || len(value) > 256 || strings.TrimSpace(value) != value {
-		return false
-	}
-	if !(strings.HasPrefix(value, "github_pat_") || strings.HasPrefix(value, "ghp_") ||
-		strings.HasPrefix(value, "gho_") || strings.HasPrefix(value, "ghu_") ||
-		strings.HasPrefix(value, "ghs_") || strings.HasPrefix(value, "ghr_") ||
-		len(value) == 40) {
-		return false
-	}
-	for _, char := range value {
-		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '_') {
-			return false
+func discardLegacyUpdateTokens(directory string) error {
+	var removeErrors []error
+	for _, name := range []string{"github-token", "github-token.tmp"} {
+		if err := os.Remove(filepath.Join(directory, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErrors = append(removeErrors, fmt.Errorf("无法删除旧更新令牌文件 %s: %w", name, err))
 		}
 	}
-	return true
-}
-
-func saveGitHubToken(directory, token string) error {
-	token = strings.TrimSpace(token)
-	if !validGitHubToken(token) {
-		return errors.New("GitHub 访问令牌格式无效")
-	}
-	if err := os.MkdirAll(directory, 0700); err != nil {
-		return err
-	}
-	path := updateTokenPath(directory)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(token+"\n"), 0600); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func readGitHubToken(directory string) (string, error) {
-	path := updateTokenPath(directory)
-	info, err := os.Lstat(path)
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() || runtime.GOOS == "linux" && info.Mode().Perm()&0077 != 0 {
-		return "", errors.New("GitHub 访问令牌文件权限不安全")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	token := strings.TrimSpace(string(data))
-	if !validGitHubToken(token) {
-		return "", errors.New("GitHub 访问令牌无效")
-	}
-	return token, nil
-}
-
-func (a *app) getUpdateState() updateState {
-	state := updateState{Current: appBuild}
-	if _, err := readGitHubToken(a.cfg.dataDirectory); err == nil {
-		state.Configured = true
-	}
-	return state
+	return errors.Join(removeErrors...)
 }
 
 func (a *app) checkForUpdate(ctx context.Context) (updateState, error) {
-	token, err := readGitHubToken(a.cfg.dataDirectory)
-	if err != nil {
-		return updateState{}, errors.New("请先保存具有私有仓库只读权限的 GitHub 访问令牌")
-	}
-	state, _, err := latestPrivateRelease(ctx, token, appBuild)
-	if err != nil {
-		return updateState{}, err
-	}
-	state.Configured = true
-	return state, nil
-}
-
-func (a *app) saveUpdateToken(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Token string `json:"token"`
-	}
-	if err := decodeJSON(w, r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, "GitHub 访问令牌格式无效")
-		return
-	}
-	if err := saveGitHubToken(a.cfg.dataDirectory, body.Token); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "currentBuild": appBuild})
-}
-
-func (a *app) deleteUpdateToken(w http.ResponseWriter, r *http.Request) {
-	err := os.Remove(updateTokenPath(a.cfg.dataDirectory))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		writeError(w, http.StatusInternalServerError, "无法删除服务器上的 GitHub 访问令牌")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"configured": false})
+	state, _, err := latestRelease(ctx, appBuild)
+	return state, err
 }
 
 func (a *app) checkUpdateHandler(w http.ResponseWriter, r *http.Request) {
@@ -207,7 +114,11 @@ func (a *app) startUpdateHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "message": "更新任务已交给 systemd 执行，服务稍后会重启。"})
 }
 
-func latestPrivateRelease(parent context.Context, token, currentBuild string) (updateState, githubReleaseAsset, error) {
+func latestRelease(parent context.Context, currentBuild string) (updateState, githubReleaseAsset, error) {
+	return latestReleaseAt(parent, currentBuild, githubReleaseAPI)
+}
+
+func latestReleaseAt(parent context.Context, currentBuild, releaseURL string) (updateState, githubReleaseAsset, error) {
 	state := updateState{Current: currentBuild}
 	current, err := strconv.ParseUint(currentBuild, 10, 64)
 	if err != nil {
@@ -215,11 +126,10 @@ func latestPrivateRelease(parent context.Context, token, currentBuild string) (u
 	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, githubReleaseAPI, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseURL, nil)
 	if err != nil {
 		return state, githubReleaseAsset{}, errors.New("无法创建 GitHub 请求")
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", githubUserAgent)
@@ -231,9 +141,9 @@ func latestPrivateRelease(parent context.Context, token, currentBuild string) (u
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return state, githubReleaseAsset{}, errors.New("GitHub 访问令牌无效或缺少该私有仓库的 Contents 读取权限")
+		return state, githubReleaseAsset{}, errors.New("无法读取公开 GitHub Release，请稍后重试")
 	case http.StatusNotFound:
-		return state, githubReleaseAsset{}, errors.New("私有仓库尚未发布可用更新")
+		return state, githubReleaseAsset{}, errors.New("公开仓库尚未发布可用更新")
 	case http.StatusTooManyRequests:
 		return state, githubReleaseAsset{}, errors.New("GitHub 暂时限制了请求，请稍后重试")
 	case http.StatusOK:
@@ -314,7 +224,7 @@ func validGitHubDigest(value string) bool {
 	return err == nil && len(decoded) == sha256.Size
 }
 
-func downloadPrivateReleaseAsset(parent context.Context, token string, asset githubReleaseAsset) ([]byte, error) {
+func downloadReleaseAsset(parent context.Context, asset githubReleaseAsset) ([]byte, error) {
 	if !validGitHubAssetURL(asset.URL, asset.ID) || asset.Size <= 0 || asset.Size > maxUpdateAsset || !validGitHubDigest(asset.Digest) {
 		return nil, errors.New("更新附件校验信息无效")
 	}
@@ -324,7 +234,6 @@ func downloadPrivateReleaseAsset(parent context.Context, token string, asset git
 	if err != nil {
 		return nil, errors.New("无法创建更新下载请求")
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", githubUserAgent)
@@ -473,19 +382,14 @@ func runUpdateHelper(args []string) error {
 }
 
 func installLatestUpdate() error {
-	directory := configuredDataDirectory()
-	token, err := readGitHubToken(directory)
-	if err != nil {
-		return errors.New("服务器端未配置有效的 GitHub 访问令牌")
-	}
-	state, asset, err := latestPrivateRelease(context.Background(), token, appBuild)
+	state, asset, err := latestRelease(context.Background(), appBuild)
 	if err != nil {
 		return err
 	}
 	if !state.Available {
 		return errors.New("没有可安装的新版本")
 	}
-	archive, err := downloadPrivateReleaseAsset(context.Background(), token, asset)
+	archive, err := downloadReleaseAsset(context.Background(), asset)
 	if err != nil {
 		return err
 	}
@@ -494,23 +398,6 @@ func installLatestUpdate() error {
 		return err
 	}
 	return replaceBinariesAndRestart(binary)
-}
-
-func configuredDataDirectory() string {
-	data, err := os.ReadFile("/etc/server-monitor.env")
-	if err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			value, ok := strings.CutPrefix(strings.TrimSpace(line), "MONITOR_DATA_DIR=")
-			if !ok {
-				continue
-			}
-			value = strings.TrimSpace(value)
-			if filepath.IsAbs(value) && filepath.Clean(value) == value {
-				return value
-			}
-		}
-	}
-	return "/var/lib/server-monitor"
 }
 
 func replaceBinariesAndRestart(binary []byte) error {

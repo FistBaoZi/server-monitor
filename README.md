@@ -15,7 +15,7 @@ chmod +x build.sh deploy/install.sh deploy/monitor-ufw
 sudo ./deploy/install.sh
 ```
 
-在私有仓库的 GitHub Releases 中下载 `latest` 附件，按服务器架构选择 `server-monitor-linux-amd64.tar.gz` 或 `server-monitor-linux-arm64.tar.gz`，上传后解压并安装：
+在公开仓库的 GitHub Releases 中下载 `latest` 附件，按服务器架构选择 `server-monitor-linux-amd64.tar.gz` 或 `server-monitor-linux-arm64.tar.gz`，上传后解压并安装：
 
 ```sh
 tar -xzf server-monitor-linux-amd64.tar.gz
@@ -49,13 +49,15 @@ sudo systemctl status server-monitor
 sudo journalctl -u server-monitor -n 100 --no-pager
 ```
 
-## 私有 GitHub 仓库在线更新
+## GitHub 仓库在线更新
 
 源码仓库为 `FistBaoZi/server-monitor`。推送到 `main` 后，GitHub Actions 会测试并构建 amd64、ARM64 部署包，更新固定的 `latest` Release。无需手工填写版本号。
 
-首次部署后，登录管理页面并打开“在线更新”。在 GitHub 创建一个仅授权 `FistBaoZi/server-monitor`、只读 `Contents` 权限的 Fine-grained personal access token，将其粘贴到页面并保存。服务器只在 `/var/lib/server-monitor/github-token` 中以 `0600` 权限保存令牌，页面和 API 不会回传令牌原文。令牌只用于读取私有 Release 和下载附件。令牌过期或撤销后，可在此页面替换。
+首次部署后，登录管理页面并打开“在线更新”即可检查公开仓库的 latest Release，无需配置 GitHub 访问令牌。
 
-检查到新构建后，可从页面启动更新。系统辅助程序会再次读取私有 Release，核对 GitHub 提供的附件 SHA-256 和服务器 CPU 架构，再替换程序并重启服务。启动健康检查失败时会尝试恢复上一份程序。更新过程使用安装器配置的受限 sudo 规则。
+启动此版本时会删除旧版本留下的 `github-token` 和 `github-token.tmp` 文件。此操作不会撤销 GitHub 上已签发的令牌。
+
+检查到新构建后，可从页面启动更新。系统辅助程序会再次读取公开 Release，核对 GitHub 提供的附件 SHA-256 和服务器 CPU 架构，再替换程序并重启服务。启动健康检查失败时会尝试恢复上一份程序。更新过程使用安装器配置的受限 sudo 规则。
 
 检查更新或安装失败时，可查看 `sudo journalctl -u server-monitor-updater.service -n 100 --no-pager` 获取系统更新任务日志。
 
@@ -74,7 +76,7 @@ sudo journalctl -u server-monitor -n 100 --no-pager
 - 实时状态约每 5 秒采样一次。启动与登录日志按需读取，时间显示为北京时间。
 - 服务默认开启自动封禁。服务启动后立即检查，之后后台每 30 秒读取本机 SSH 日志样本。样本内任意 10 分钟窗口的失败次数达到 5 次、且样本内没有成功登录的 IP 会自动拉黑，无效账号也计入失败。白名单 IP 和已记录的管理地址会跳过封禁。加入白名单时会尝试解除本应用已有的封禁。只有 UFW 已启用且辅助程序权限正常时才能写入规则。
 - SSH 登录页提供可信 IP 白名单，最多保存 256 个单独的 IPv4 或 IPv6 地址。自动封禁在服务启动时立即执行。建议尽快加入常用管理 IP，白名单会跳过后续自动和手动封禁；若该地址已有本应用添加的 UFW 规则，加入白名单时会尝试解除。
-- 在线更新默认不执行。管理员保存只读私有仓库访问令牌后，可查看 latest Release 并手动启动更新。更新令牌不会显示在页面、API 响应或服务日志中。
+- 在线更新默认不执行。管理员可查看公开仓库的 latest Release，并手动启动更新。服务匿名读取发布信息和附件，更新包仍会校验 SHA-256 与服务器 CPU 架构。
 - UFW 写入需要安装脚本配置的受限辅助程序。服务账号不能直接执行其他 root 命令。拉黑前会重新读取规则，并保护当前浏览器访问地址和服务器本机地址。
 - 登录使用 HttpOnly、SameSite Strict 会话 Cookie、CSRF 令牌和失败次数限制。默认 Cookie 要求 HTTPS。若临时通过本机 HTTP 调试，可在 `/etc/server-monitor.env` 中设置 `MONITOR_COOKIE_SECURE=false`，公网部署请保持 `true` 并使用 HTTPS。
 - systemd 日志需要当前账号具备读取权限。安装脚本会将服务账号加入 `adm` 组。不同发行版若使用不同日志组，请相应调整服务的 `SupplementaryGroups`。

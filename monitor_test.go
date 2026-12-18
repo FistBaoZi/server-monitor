@@ -7,12 +7,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -105,63 +107,74 @@ func TestAutoBlockDefaultsOnButHonorsSavedOffSetting(t *testing.T) {
 	}
 }
 
-func TestGitHubTokenIsStoredServerSideAndNeverReturned(t *testing.T) {
-	directory := t.TempDir()
-	token := "github_pat_" + strings.Repeat("A", 50)
-	if !validGitHubToken(token) {
-		t.Fatal("test token should be valid")
-	}
-	if err := saveGitHubToken(directory, token); err != nil {
-		t.Fatal(err)
-	}
-	replacement := "github_pat_" + strings.Repeat("B", 50)
-	if err := saveGitHubToken(directory, replacement); err != nil {
-		t.Fatalf("token rotation failed: %v", err)
-	}
-	loaded, err := readGitHubToken(directory)
-	if err != nil || loaded != replacement {
-		t.Fatalf("saved token could not be read: %v", err)
-	}
-	state := (&app{cfg: config{dataDirectory: directory}}).getUpdateState()
+func TestUpdateStatusIsAvailableWithoutTokenConfiguration(t *testing.T) {
+	state := (&app{}).getUpdateState()
 	encoded, err := json.Marshal(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.Configured || strings.Contains(string(encoded), token) || strings.Contains(string(encoded), replacement) {
-		t.Fatalf("update state must report configuration without revealing token: %s", encoded)
+	if state.Current != appBuild || strings.Contains(string(encoded), "configured") {
+		t.Fatalf("update status should only report the current build: %s", encoded)
 	}
-	if validGitHubToken("github_pat_bad token") || validGitHubToken("short") {
-		t.Fatal("malformed GitHub token should be rejected")
-	}
-}
 
-func TestUpdateTokenAPIRequiresAuthenticatedCSRFAndDoesNotEchoSecret(t *testing.T) {
-	directory := t.TempDir()
 	csrf := "csrf-test-token"
 	sessionID := strings.Repeat("a", 64)
 	app := &app{
-		cfg:      config{username: "admin", dataDirectory: directory},
+		cfg:      config{username: "admin"},
 		sessions: map[string]webSession{sessionID: {csrf: csrf, expiresAt: time.Now().Add(time.Hour)}},
 		failures: map[string]loginFailure{},
 	}
-	token := "github_pat_" + strings.Repeat("C", 48)
-	request := httptest.NewRequest(http.MethodPost, "/api/update/token", strings.NewReader(`{"token":"`+token+`"}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/update/token", strings.NewReader(`{"token":"unused"}`))
 	request.Host = "example.test"
 	request.Header.Set("Origin", "http://example.test")
 	request.Header.Set("X-CSRF-Token", csrf)
 	request.AddCookie(&http.Cookie{Name: sessionCookie, Value: sessionID})
 	response := httptest.NewRecorder()
 	app.api(response, request)
-	if response.Code != http.StatusOK || strings.Contains(response.Body.String(), token) {
-		t.Fatalf("token endpoint failed or revealed the secret: status=%d body=%s", response.Code, response.Body.String())
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("removed token API should not be available, got %d", response.Code)
 	}
-	statusRequest := httptest.NewRequest(http.MethodGet, "/api/update/status", nil)
-	statusRequest.AddCookie(&http.Cookie{Name: sessionCookie, Value: sessionID})
-	statusRequest.Host = "example.test"
-	statusResponse := httptest.NewRecorder()
-	app.api(statusResponse, statusRequest)
-	if statusResponse.Code != http.StatusOK || strings.Contains(statusResponse.Body.String(), token) || !strings.Contains(statusResponse.Body.String(), `"configured":true`) {
-		t.Fatalf("update status did not safely report token configuration: %s", statusResponse.Body.String())
+}
+
+func TestDiscardLegacyUpdateTokens(t *testing.T) {
+	directory := t.TempDir()
+	for _, name := range []string{"github-token", "github-token.tmp"} {
+		if err := os.WriteFile(filepath.Join(directory, name), []byte("obsolete credential"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := discardLegacyUpdateTokens(directory); err != nil {
+		t.Fatalf("legacy credential cleanup failed: %v", err)
+	}
+	for _, name := range []string{"github-token", "github-token.tmp"} {
+		if _, err := os.Stat(filepath.Join(directory, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("legacy credential file %s remains, stat error: %v", name, err)
+		}
+	}
+}
+
+func TestLatestPublicReleaseRequestDoesNotUseAuthorization(t *testing.T) {
+	archName, err := updateAssetName(runtime.GOARCH)
+	if err != nil {
+		t.Skip(err.Error())
+	}
+	var gotAuthorization string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthorization = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"tag_name":"latest","body":"Release notes\n<!-- server-monitor updater\nbuild=2\n-->","assets":[{"id":1234,"name":%q,"size":1,"url":"https://api.github.com/repos/FistBaoZi/server-monitor/releases/assets/1234","digest":"sha256:%s"}]}`, archName, strings.Repeat("a", 64))
+	}))
+	defer server.Close()
+
+	state, _, err := latestReleaseAt(context.Background(), "1", server.URL)
+	if err != nil {
+		t.Fatalf("public Release check failed: %v", err)
+	}
+	if gotAuthorization != "" {
+		t.Fatalf("public Release request unexpectedly sent Authorization: %q", gotAuthorization)
+	}
+	if !state.Available || state.Latest != "2" {
+		t.Fatalf("expected newer public Release, got %#v", state)
 	}
 }
 
@@ -264,32 +277,6 @@ func TestWhitelistAddAndRemovePersistsAndProtectsAddress(t *testing.T) {
 	app.changeWhitelist(removed, remove)
 	if removed.Code != http.StatusOK || len(loadTrustedIPs(directory)) != 0 {
 		t.Fatalf("removing trusted IP failed: status=%d body=%s", removed.Code, removed.Body.String())
-	}
-}
-
-func TestPrivateGitHubLatestReleaseIntegration(t *testing.T) {
-	token := os.Getenv("SERVER_MONITOR_TEST_GITHUB_TOKEN")
-	if token == "" {
-		t.Skip("set SERVER_MONITOR_TEST_GITHUB_TOKEN to run the private Release integration test")
-	}
-	if !validGitHubToken(token) {
-		t.Fatal("integration test token has an invalid format")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	state, asset, err := latestPrivateRelease(ctx, token, "0")
-	if err != nil {
-		t.Fatalf("private latest Release check failed: %v", err)
-	}
-	if !state.Available || state.Latest == "" {
-		t.Fatalf("expected a newer private Release, got %#v", state)
-	}
-	archive, err := downloadPrivateReleaseAsset(ctx, token, asset)
-	if err != nil {
-		t.Fatalf("private Release asset download failed: %v", err)
-	}
-	if _, err := extractLinuxBinary(archive, runtime.GOARCH); err != nil {
-		t.Fatalf("private Release package validation failed: %v", err)
 	}
 }
 

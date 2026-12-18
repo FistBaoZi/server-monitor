@@ -215,37 +215,15 @@
   function renderUpdate() {
     const data = state.update || {}
     const check = state.updateCheck
-    const tokenState = data.configured
-      ? '<span class="update-pill good">访问令牌已保存在服务器</span>'
-      : '<span class="update-pill warn">尚未配置访问令牌</span>'
     const result = check?.error
       ? `<div class="error-card update-result" role="alert">${esc(check.error)}</div>`
       : check?.pending
         ? `<div class="update-result available"><div><b>更新任务已启动</b><p>systemd 正在下载、校验并安装构建 ${esc(check.latestBuild)}，服务完成重启后可重新登录确认状态。</p></div><span class="loader"></span></div>`
       : check?.available
         ? `<div class="update-result available"><div><b>发现新构建 ${esc(check.latestBuild)}</b><p>${esc(check.notes || 'GitHub latest Release 已提供当前服务器架构的更新。')}</p></div><button class="primary" data-action="install-update" data-build="${esc(check.latestBuild)}">安装并重启服务</button></div>`
-        : check?.configured
-          ? `<div class="update-result"><b>${check.latestBuild ? `当前已是最新构建 ${esc(check.currentBuild)}` : `当前构建 ${esc(check.currentBuild || '开发版')}`}</b><p>${esc(check.notes || '当前没有可用的新构建。')}</p></div>`
-          : '<div class="update-result"><p>保存令牌后检查私有仓库的 latest Release。</p></div>'
-    document.querySelector('#page-content').innerHTML = pageHead('在线更新', '检查并安装 FistBaoZi/server-monitor 私有仓库中的最新构建。') +
-      `<section class="panel update-panel"><div class="panel-head"><div><h2>GitHub 访问令牌</h2><p>Fine-grained token 仅需对 server-monitor 仓库授予 Contents 读取权限。</p></div>${tokenState}</div><div class="panel-body">
-      <form id="github-token-form" class="token-form"><label for="github-token">${data.configured ? '替换访问令牌' : '访问令牌'}</label><div class="token-input-row"><input id="github-token" name="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="github_pat_…" required maxlength="256"><button class="secondary" type="submit">保存到服务器</button></div><small>令牌仅写入服务端权限为 0600 的文件，保存后不会再次显示。请勿粘贴其他用途的令牌。</small></form>
-      ${data.configured ? '<button class="text-danger" data-action="remove-github-token">删除服务器上的令牌</button>' : ''}</div></section>
-      <section class="panel update-panel"><div class="panel-head"><div><h2>最新构建</h2><p>自动跟随固定的 latest Release，无需输入版本号。</p></div><button class="secondary" data-action="check-update" ${data.configured ? '' : 'disabled'}>${icon('refresh')}检查更新</button></div><div class="panel-body">${result}<p class="update-warning">安装会下载对应服务器架构的程序，校验 GitHub 附件 SHA-256，通过受限系统辅助程序替换文件并重启服务。失败时会尝试回滚。</p></div></section>`
-    document.querySelector('#github-token-form').addEventListener('submit', async event => {
-      event.preventDefault()
-      const form = new FormData(event.currentTarget)
-      const button = event.currentTarget.querySelector('button[type="submit"]')
-      button.disabled = true
-      try {
-        await request('/api/update/token', { method: 'POST', body: JSON.stringify({ token: form.get('token') }) })
-        state.update = await request('/api/update/status')
-        state.updateCheck = null
-        toast('GitHub 访问令牌已安全保存')
-        renderUpdate()
-        void checkForUpdate()
-      } catch (err) { toast(err.message, true); button.disabled = false }
-    })
+      : `<div class="update-result"><b>${check?.latestBuild ? `当前已是最新构建 ${esc(check.currentBuild)}` : `当前构建 ${esc(check?.currentBuild || data.currentBuild || '开发版')}`}</b><p>${esc(check?.notes || '当前没有可用的新构建。')}</p></div>`
+    document.querySelector('#page-content').innerHTML = pageHead('在线更新', '检查并安装 FistBaoZi/server-monitor 公开仓库中的最新构建。') +
+      `<section class="panel update-panel"><div class="panel-head"><div><h2>最新构建</h2><p>自动跟随公开仓库的 latest Release，无需配置访问令牌。</p></div><button class="secondary" data-action="check-update">${icon('refresh')}检查更新</button></div><div class="panel-body">${result}<p class="update-warning">安装会下载对应服务器架构的程序，校验 GitHub 附件 SHA-256，通过受限系统辅助程序替换文件并重启服务。失败时会尝试回滚。</p></div></section>`
   }
   async function checkForUpdate() {
     try {
@@ -253,24 +231,15 @@
       state.lastUpdate = beijingNow()
       renderUpdate()
     } catch (err) {
-      state.updateCheck = { configured: !!state.update?.configured, error: err.message }
+      state.updateCheck = { error: err.message }
       renderUpdate()
     }
-  }
-  async function removeGitHubToken() {
-    try {
-      await request('/api/update/token', { method: 'DELETE' })
-      state.update = await request('/api/update/status')
-      state.updateCheck = null
-      renderUpdate()
-      toast('服务器上的 GitHub 访问令牌已删除')
-    } catch (err) { toast(err.message, true) }
   }
   async function installUpdate(build) {
     try {
       const result = await request('/api/update/install', { method: 'POST', body: JSON.stringify({ build }) })
       toast(result.message || '更新任务已启动')
-      state.updateCheck = { configured: true, currentBuild: state.update?.currentBuild, latestBuild: build, pending: true }
+      state.updateCheck = { currentBuild: state.update?.currentBuild, latestBuild: build, pending: true }
       renderUpdate()
     } catch (err) { toast(err.message, true); void checkForUpdate() }
   }
@@ -375,7 +344,6 @@
     }
     if (action === 'auto-block') void changeAutoBlock()
     if (action === 'check-update') void checkForUpdate()
-    if (action === 'remove-github-token') confirmAction('删除 GitHub 访问令牌？', '服务器将无法再读取私有仓库的更新。', '删除令牌', () => removeGitHubToken())
     if (action === 'install-update') confirmAction('安装最新构建？', '监控服务会短暂重启，更新期间页面连接可能中断。', '开始更新', () => installUpdate(actionNode.dataset.build))
     if (action === 'block') {
       const ip = actionNode.dataset.ip
