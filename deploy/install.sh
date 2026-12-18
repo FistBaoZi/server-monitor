@@ -18,6 +18,7 @@ fi
 command -v systemctl >/dev/null || { echo 'This installer requires systemd.' >&2; exit 1; }
 command -v visudo >/dev/null || { echo 'Install sudo before configuring the UFW helper.' >&2; exit 1; }
 command -v python3 >/dev/null || { echo 'Install python3 before configuring the UFW helper.' >&2; exit 1; }
+visudo -cf "$ROOT/deploy/server-monitor.sudoers"
 
 if ! id server-monitor >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/server-monitor --create-home --shell /usr/sbin/nologin server-monitor
@@ -29,7 +30,6 @@ install -o root -g root -m 0755 "$BIN" /usr/local/sbin/server-monitor-update
 install -o root -g root -m 0755 "$ROOT/deploy/monitor-ufw" /usr/local/sbin/monitor-ufw
 
 install -o root -g root -m 0440 "$ROOT/deploy/server-monitor.sudoers" /etc/sudoers.d/server-monitor
-visudo -cf /etc/sudoers.d/server-monitor
 install -o root -g root -m 0644 "$ROOT/deploy/server-monitor.service" /etc/systemd/system/server-monitor.service
 
 created_password=0

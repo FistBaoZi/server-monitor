@@ -1,3 +1,2 @@
-Defaults:server-monitor !requiretty
 server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/monitor-ufw status, /usr/local/sbin/monitor-ufw block *, /usr/local/sbin/monitor-ufw unblock *
 server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/server-monitor-update --update-helper start
