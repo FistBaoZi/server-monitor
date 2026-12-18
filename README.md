@@ -6,6 +6,30 @@
 
 ## Ubuntu / Debian 部署
 
+### 一键部署和更新
+
+适用于运行 systemd 的 Ubuntu 和 Debian 服务器（amd64、arm64）。远程命令需要 Bash、curl 和 CA 证书。以 root 登录时可省略 `sudo`。
+
+首次部署
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FistBaoZi/server-monitor/main/deploy/deploy.sh | sudo bash
+```
+
+更新已安装的服务
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FistBaoZi/server-monitor/main/deploy/update.sh | sudo bash
+```
+
+已克隆仓库时，可在项目根目录执行 `sudo bash deploy/deploy.sh` 或 `sudo bash deploy/update.sh`。两种方式都会按 CPU 架构下载本仓库 [latest Release](https://github.com/FistBaoZi/server-monitor/releases/tag/latest) 的预编译包，校验 SHA-256 和程序架构，无需 GitHub 令牌或 Go 环境。刚推送的改动需要等 GitHub Actions 发布完成后才能安装。
+
+脚本通过 APT 补齐缺少的依赖，包括 Python 3、sudo、OpenSSL 和 UFW。脚本不会执行 `ufw enable`。首次部署后请保存终端显示的管理员密码，默认监听 `127.0.0.1:28081`。
+
+更新会保留 `/etc/server-monitor.env`、密码和数据目录，覆盖程序、辅助程序、sudoers 规则和 systemd 服务文件，并重启服务。安装失败或重启后服务未运行时，脚本会尝试还原这五个文件。更新脚本发现安装不完整时会退出。
+
+### 手动部署
+
 在 Linux 服务器安装 Go 1.26.2 或更新版本、sudo、Python 3、systemd 和 UFW。将本目录复制到服务器后运行：
 
 ```sh
