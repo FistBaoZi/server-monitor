@@ -57,13 +57,6 @@ jobs:
           sha256sum server-monitor-linux-amd64.tar.gz \
             server-monitor-linux-arm64.tar.gz > SHA256SUMS.txt
 
-      - name: Move the fixed latest tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git tag -f latest "$GITHUB_SHA"
-          git push --force origin refs/tags/latest
-
       - name: Create or update the latest release
         env:
           GH_TOKEN: ${{ github.token }}
