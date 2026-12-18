@@ -57,6 +57,7 @@ type app struct {
 	sessions         map[string]webSession
 	failures         map[string]loginFailure
 	protectedClients map[netip.Addr]time.Time
+	whitelistedIPs   map[netip.Addr]bool
 	mu               sync.Mutex
 	firewallMu       sync.Mutex
 	autoBlock        bool
@@ -79,10 +80,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	a := &app{cfg: cfg, sessions: map[string]webSession{}, failures: map[string]loginFailure{}, protectedClients: loadProtectedClients(cfg.dataDirectory)}
+	a := &app{cfg: cfg, sessions: map[string]webSession{}, failures: map[string]loginFailure{}, protectedClients: loadProtectedClients(cfg.dataDirectory), whitelistedIPs: loadTrustedIPs(cfg.dataDirectory)}
 	a.autoBlock = loadAutoBlock(cfg.dataDirectory)
 	if a.autoBlock {
-		a.autoMessage = "后台封禁已开启，正在等待管理员登录后检查。"
+		a.autoMessage = "自动封禁已开启，服务启动后会立即检查，之后每 30 秒检查一次。"
 	} else {
 		a.autoMessage = "自动封禁已关闭。"
 	}
@@ -236,6 +237,10 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 		a.changeFirewall(w, r)
 	case r.URL.Path == "/api/auto-block" && r.Method == http.MethodPost:
 		a.changeAutoBlock(w, r)
+	case r.URL.Path == "/api/whitelist" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"addresses": a.trustedIPList()})
+	case r.URL.Path == "/api/whitelist" && (r.Method == http.MethodPost || r.Method == http.MethodDelete):
+		a.changeWhitelist(w, r)
 	case r.URL.Path == "/api/update/status" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, a.getUpdateState())
 	case r.URL.Path == "/api/update/token" && r.Method == http.MethodPost:
@@ -520,10 +525,6 @@ func (a *app) runAutoBlockCheck() {
 			log.Printf("自动封禁检查失败：%s", failure)
 		}
 	}
-	if len(clients) == 0 {
-		finish("等待管理员登录，以保护当前访问地址后开始自动检查。", "")
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	history := collectLoginHistory(ctx)
@@ -531,7 +532,11 @@ func (a *app) runAutoBlockCheck() {
 		finish("无法读取 SSH 登录记录。", history.Notice)
 		return
 	}
-	state := a.firewallStatusFor(clients[0], clients)
+	var clientIP netip.Addr
+	if len(clients) > 0 {
+		clientIP = clients[0]
+	}
+	state := a.firewallStatusFor(clientIP, clients)
 	if !state.Active {
 		message := state.Notice
 		if message == "" {
@@ -551,7 +556,7 @@ func (a *app) runAutoBlockCheck() {
 		}
 	}
 	if len(eligible) == 0 {
-		finish("近 10 分钟没有达到条件的 IP。失败和无效账号都会计入。", "")
+		finish("日志样本中没有达到封禁条件的来源。失败和无效账号都会计入。", "")
 		return
 	}
 	a.mu.Lock()

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -31,7 +32,7 @@ func TestParseLoginAttemptsDeduplicatesInvalidUserPrefix(t *testing.T) {
 	}
 }
 
-func TestDetectBruteForceRequiresFiveRecentFailuresAndNoSuccessForAuto(t *testing.T) {
+func TestDetectBruteForceRequiresFiveFailuresInTenMinutesAndNoSuccessInSample(t *testing.T) {
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	var logs []string
 	for i := range 5 {
@@ -50,8 +51,22 @@ func TestDetectBruteForceRequiresFiveRecentFailuresAndNoSuccessForAuto(t *testin
 	}
 	rows[len(rows)-1].Time = now.Add(-20 * time.Minute).In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05")
 	group = detectBruteForce(rows, now)
-	if len(group) != 1 || !group[0].AutoEligible {
-		t.Fatalf("an older success should not suppress current brute force, got %#v", group)
+	if len(group) != 1 || group[0].AutoEligible {
+		t.Fatalf("a successful login in the sampled log should protect the source, got %#v", group)
+	}
+}
+
+func TestHistoricalBruteForceFailuresRemainAutoEligibleAtStartup(t *testing.T) {
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	var logs []string
+	for i := range 5 {
+		stamp := now.Add(-24*time.Hour - time.Duration(5-i)*time.Minute).Format(time.RFC3339)
+		logs = append(logs, stamp+" host sshd["+string(rune('1'+i))+"]: Failed password for root from 192.0.2.21 port 5001 ssh2")
+	}
+	rows := parseLoginAttempts(strings.Join(logs, "\n"), now, 200)
+	groups := detectBruteForce(rows, now)
+	if len(groups) != 1 || groups[0].RecentFailures != 0 || !groups[0].AutoEligible {
+		t.Fatalf("historical brute-force bursts should be blocked on startup, got %#v", groups)
 	}
 }
 
@@ -202,6 +217,53 @@ func TestUpdateArchiveExtractionRejectsBadELFAndTraversal(t *testing.T) {
 	_, err = extractLinuxBinary(makeArchive("../server-monitor-linux-amd64"), "amd64")
 	if err == nil || !strings.Contains(err.Error(), "路径") {
 		t.Fatalf("path traversal should be rejected, got %v", err)
+	}
+}
+
+func TestTrustedIPValidationAndPersistence(t *testing.T) {
+	if _, err := validateTrustedIP("198.51.100.44"); err != nil {
+		t.Fatalf("valid single IP rejected: %v", err)
+	}
+	for _, value := range []string{"198.51.100.0/24", "127.0.0.1", "::1", "224.0.0.1", "bad-ip"} {
+		if _, err := validateTrustedIP(value); err == nil {
+			t.Errorf("invalid trusted IP %q accepted", value)
+		}
+	}
+	directory := t.TempDir()
+	addresses := []string{"198.51.100.44", "2001:db8::44"}
+	if err := saveTrustedIPs(directory, addresses); err != nil {
+		t.Fatal(err)
+	}
+	loaded := loadTrustedIPs(directory)
+	if len(loaded) != 2 || !loaded[netip.MustParseAddr("198.51.100.44")] || !loaded[netip.MustParseAddr("2001:db8::44")] {
+		t.Fatalf("trusted addresses did not survive restart: %#v", loaded)
+	}
+}
+
+func TestWhitelistAddAndRemovePersistsAndProtectsAddress(t *testing.T) {
+	directory := t.TempDir()
+	app := &app{cfg: config{dataDirectory: directory}, whitelistedIPs: map[netip.Addr]bool{}}
+	ip := "198.51.100.45"
+	add := httptest.NewRequest(http.MethodPost, "/api/whitelist", strings.NewReader(`{"ip":"`+ip+`"}`))
+	add.RemoteAddr = "192.0.2.80:1234"
+	response := httptest.NewRecorder()
+	app.changeWhitelist(response, add)
+	if response.Code != http.StatusOK {
+		t.Fatalf("adding trusted IP failed: %d %s", response.Code, response.Body.String())
+	}
+	if _, ok := loadTrustedIPs(directory)[netip.MustParseAddr(ip)]; !ok {
+		t.Fatal("trusted IP was not persisted")
+	}
+	state := app.firewallStatusFor(netip.Addr{}, nil)
+	if !slices.Contains(state.ProtectedIPs, ip) {
+		t.Fatalf("trusted IP is absent from protected firewall addresses: %#v", state.ProtectedIPs)
+	}
+	remove := httptest.NewRequest(http.MethodDelete, "/api/whitelist", strings.NewReader(`{"ip":"`+ip+`"}`))
+	remove.RemoteAddr = add.RemoteAddr
+	removed := httptest.NewRecorder()
+	app.changeWhitelist(removed, remove)
+	if removed.Code != http.StatusOK || len(loadTrustedIPs(directory)) != 0 {
+		t.Fatalf("removing trusted IP failed: status=%d body=%s", removed.Code, removed.Body.String())
 	}
 }
 

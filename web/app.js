@@ -1,5 +1,5 @@
 (() => {
-  const state = { csrf: '', tab: 'live', metrics: null, boot: null, login: null, firewall: null, update: null, updateCheck: null,
+  const state = { csrf: '', tab: 'live', metrics: null, boot: null, login: null, firewall: null, update: null, updateCheck: null, whitelist: [],
     filter: '全部', query: '', suspectView: false, busy: false, lastUpdate: '', autoBlock: false }
   const app = document.querySelector('#app')
   const toastNode = document.querySelector('#toast')
@@ -140,7 +140,7 @@
     const sections = (data.sections || []).map(section => `<details class="history-section" ${section.key === 'events' ? 'open' : ''}><summary>${esc(bootLabels[section.key] || section.key)}<small>${section.lines?.length ? `${section.lines.length} 行` : section.notice ? '查看提示' : '无记录'}</small></summary>
       ${section.notice ? `<p class="history-notice">${esc(section.notice)}</p>` : ''}${section.lines?.length ? `${bootGuides[section.key] ? `<p class="history-notice" style="color:#82979b">${esc(bootGuides[section.key])}</p>` : ''}<pre>${esc(section.lines.join('\n'))}</pre>` : ''}</details>`).join('')
     document.querySelector('#page-content').innerHTML = pageHead('重启排查', '查看最近开关机记录、上次启动日志和可能的异常线索。') +
-      `<div class="switch-row"><button class="switch" role="switch" aria-checked="${!!data.autoBlock}" data-action="auto-block"></button><div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>后台每 30 秒检查。10 分钟内失败至少 5 次、没有成功登录时封禁。无效账号也计入失败。默认开启。</small></div></div><section class="panel"><div class="panel-head"><div><h2>系统启动记录</h2><p>${esc(data.host)} · 服务器时区 ${esc(data.timezone || '未知')} · 北京时间 UTC+8</p></div></div><div class="panel-body"><div class="boot-times"><div class="boot-time"><small>最近开机时间</small><b>${esc(data.bootTime || '未获取到')}</b></div><div class="boot-time"><small>服务器当前时间</small><b>${esc(data.serverTime || '未获取到')}</b></div></div>${sections}</div></section>`
+      `<div class="switch-row"><button class="switch" role="switch" aria-checked="${!!data.autoBlock}" data-action="auto-block"></button><div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会封禁。白名单地址会跳过封禁。默认开启。</small></div></div><section class="panel"><div class="panel-head"><div><h2>系统启动记录</h2><p>${esc(data.host)} · 服务器时区 ${esc(data.timezone || '未知')} · 北京时间 UTC+8</p></div></div><div class="panel-body"><div class="boot-times"><div class="boot-time"><small>最近开机时间</small><b>${esc(data.bootTime || '未获取到')}</b></div><div class="boot-time"><small>服务器当前时间</small><b>${esc(data.serverTime || '未获取到')}</b></div></div>${sections}</div></section>`
   }
   const filters = ['全部', '成功', '失败', '无效账号']
   function attemptMatches(a, query) { return `${a.user} ${a.source}`.toLowerCase().includes(query) }
@@ -150,13 +150,19 @@
     const search = state.query.trim().toLowerCase()
     const attempts = data.attempts || []
     const matches = attempts.filter(a => attemptMatches(a, search))
+    const trustedIPs = new Set(state.whitelist || [])
     const successesByIP = new Map()
     for (const row of attempts) if (row.result === 'accepted') successesByIP.set(row.source, (successesByIP.get(row.source) || 0) + 1)
     const suspects = (data.suspects || []).filter(a => a.source.toLowerCase().includes(search) || a.users?.some(u => u.toLowerCase().includes(search)))
-    const displayRows = state.suspectView ? suspects.map(row => `<tr><td class="mono">${esc(row.source)}</td><td><b>${row.failures}</b> / ${row.peak} 次<small class="suspect-activity">近 10 分钟失败 ${row.recentFailures || 0} · 成功 ${row.recentSuccesses || 0} · ${row.autoEligible ? '达到自动封禁条件' : '当前不满足自动条件'}</small></td><td>${esc((row.users || []).join('、') || '—')}</td><td class="mono">${esc(row.lastTime)}</td><td><button class="inline-action" data-action="block" data-ip="${esc(row.source)}">拉黑</button></td></tr>`).join('') : matches.filter(a => state.filter === '全部' || (state.filter === '成功' && a.result === 'accepted') || (state.filter === '失败' && a.result === 'failed') || (state.filter === '无效账号' && a.result === 'invalid')).map(row => {
+    const displayRows = state.suspectView ? suspects.map(row => {
+      const trusted = trustedIPs.has(row.source)
+      const condition = trusted ? '白名单，自动封禁已跳过' : row.autoEligible ? '符合启动及后台自动封禁条件' : '样本内有成功登录或失败峰值不足'
+      return `<tr><td class="mono">${esc(row.source)}${trusted ? '<small class="trusted-label">白名单信任</small>' : ''}</td><td><b>${row.failures}</b> / ${row.peak} 次<small class="suspect-activity">近 10 分钟失败 ${row.recentFailures || 0} · 成功 ${row.recentSuccesses || 0} · ${condition}</small></td><td>${esc((row.users || []).join('、') || '—')}</td><td class="mono">${esc(row.lastTime)}</td><td>${trusted ? '<button class="inline-action" disabled>已信任</button>' : `<button class="inline-action" data-action="block" data-ip="${esc(row.source)}">拉黑</button>`}</td></tr>`
+    }).join('') : matches.filter(a => state.filter === '全部' || (state.filter === '成功' && a.result === 'accepted') || (state.filter === '失败' && a.result === 'failed') || (state.filter === '无效账号' && a.result === 'invalid')).map(row => {
       const tag = row.result === 'accepted' ? '<span class="tag success">成功</span>' : row.result === 'invalid' ? '<span class="tag invalid">无效账号</span>' : '<span class="tag failed">失败</span>'
       const method = ({ password: '密码', publickey: '公钥', pam: 'PAM', 'keyboard-interactive/pam': '交互式 / PAM' })[row.method] || row.method || '—'
-      const action = row.source && row.source !== '—' ? `<button class="inline-action" data-action="block" data-ip="${esc(row.source)}">拉黑</button>` : '—'
+      const trusted = trustedIPs.has(row.source)
+      const action = trusted ? '<button class="inline-action" disabled>已信任</button>' : row.source && row.source !== '—' ? `<button class="inline-action" data-action="block" data-ip="${esc(row.source)}">拉黑</button>` : '—'
       return `<tr><td class="mono">${esc(row.time)}</td><td>${esc(row.user || '—')}</td><td class="mono">${esc(row.source || '—')}</td><td>${esc(method)}</td><td>${tag}</td><td>${action}</td></tr>`
     }).join('')
     const suspectLabel = `疑似来源 ${suspects.length}`
@@ -166,12 +172,25 @@
       ? `<p class="auto-status error" role="alert">后台检查失败 ${data.autoBlockCheckedAt ? `· ${esc(data.autoBlockCheckedAt)}` : ''} · ${esc(data.autoBlockError)}</p>`
       : `<p class="auto-status" role="status">${data.autoBlockCheckedAt ? `最近后台检查 ${esc(data.autoBlockCheckedAt)} · ` : ''}${esc(data.autoBlockMessage || '后台每 30 秒检查，无需保持此页面打开。')}</p>`
     document.querySelector('#page-content').innerHTML = pageHead('SSH 登录', '查看登录尝试和高频失败来源。拉黑会拒绝该 IP 访问服务器的所有入站端口。') +
-      `<div class="switch-row"><button class="switch" role="switch" aria-checked="${!!data.autoBlock}" data-action="auto-block"></button><div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>后台每 30 秒检查，无需保持此页面打开。10 分钟内失败至少 5 次且没有成功登录时封禁，无效账号也计入失败。默认开启。</small></div></div>${autoStatus}
+      `<div class="switch-row"><button class="switch" role="switch" aria-checked="${!!data.autoBlock}" data-action="auto-block"></button><div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会自动封禁。无效账号也计入失败。白名单地址不会被自动或手动封禁。</small></div></div>${autoStatus}
+      <section class="panel whitelist-panel"><div class="panel-head"><div><h2>可信 IP 白名单</h2><p>添加你常用的 SSH 或管理来源 IP，自动检查和手动拉黑都会跳过这些地址。</p></div><span class="rule-count">${trustedIPs.size} 个地址</span></div><div class="panel-body"><form id="whitelist-form" class="whitelist-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" required><button class="secondary" type="submit">加入白名单</button></form><div class="whitelist-list">${[...trustedIPs].map(ip => `<span class="whitelist-item"><code>${esc(ip)}</code><button type="button" data-action="remove-whitelist" data-ip="${esc(ip)}" aria-label="移除 ${esc(ip)}">移除</button></span>`).join('') || '<small class="whitelist-empty">尚未添加可信地址。建议先加入你的固定管理 IP。</small>'}</div></div></section>
       ${data.notice ? `<p class="history-notice">${esc(data.notice)}</p>` : ''}<div class="toolbar"><div class="segmented">${filters.map(name => `<button data-filter="${name}" class="${!state.suspectView && state.filter === name ? 'active' : ''}">${name}</button>`).join('')}<button data-action="suspects" class="${state.suspectView ? 'active' : ''}">${suspectLabel}</button></div><input class="search-input" type="search" aria-label="搜索用户名或 IP" placeholder="搜索账号或 IP" value="${esc(state.query)}"></div>
-      <div class="section-title" style="margin-top:0"><small>${sourceText}${state.suspectView ? '疑似项按日志样本统计，自动条件看近 10 分钟计数。' : '最多显示最近 200 次登录尝试。失败包括无效账号。'}</small><small>${rowCount} 条</small></div>
+      <div class="section-title" style="margin-top:0"><small>${sourceText}${state.suspectView ? '疑似项按日志样本中任意 10 分钟失败峰值统计。' : '最多显示最近 200 次登录尝试。失败包括无效账号。'}</small><small>${rowCount} 条</small></div>
       <div class="table-wrap"><table class="data-table"><thead><tr>${state.suspectView ? '<th>来源 IP</th><th>失败总数 / 10 分钟峰值</th><th>尝试账号</th><th>最近失败（北京时间）</th><th>操作</th>' : '<th>登录时间（北京时间）</th><th>账号</th><th>来源 IP</th><th>认证方式</th><th>结果</th><th>操作</th>'}</tr></thead><tbody>${displayRows || `<tr><td class="table-empty" colspan="6">${state.suspectView ? '近期没有达到标记条件的来源。' : '没有符合条件的 SSH 登录记录。'}</td></tr>`}</tbody></table></div>`
     const input = document.querySelector('.search-input')
     input.addEventListener('input', event => { state.query = event.target.value; renderLoginHistory(); const next = document.querySelector('.search-input'); next.focus(); next.setSelectionRange(next.value.length, next.value.length) })
+    document.querySelector('#whitelist-form').addEventListener('submit', async event => {
+      event.preventDefault()
+      const form = new FormData(event.currentTarget)
+      const button = event.currentTarget.querySelector('button')
+      button.disabled = true
+      try {
+        const result = await request('/api/whitelist', { method: 'POST', body: JSON.stringify({ ip: form.get('ip') }) })
+        state.whitelist = result.addresses || []
+        toast(result.message || 'IP 已加入白名单')
+        renderLoginHistory()
+      } catch (err) { toast(err.message, true); button.disabled = false }
+    })
   }
   function renderFirewall() {
     const data = state.firewall
@@ -270,7 +289,9 @@
         state.lastUpdate = beijingNow()
         renderBoot()
       } else if (state.tab === 'login') {
-        state.login = await request('/api/login-history')
+        const [history, whitelist] = await Promise.all([request('/api/login-history'), request('/api/whitelist')])
+        state.login = history
+        state.whitelist = whitelist.addresses || []
         state.autoBlock = state.login.autoBlock
         state.lastUpdate = beijingNow()
         renderLoginHistory()
@@ -341,6 +362,17 @@
     if (action === 'refresh') void refreshCurrent()
     if (action === 'logout') void logout()
     if (action === 'suspects') { state.suspectView = !state.suspectView; renderLoginHistory() }
+    if (action === 'remove-whitelist') {
+      const ip = actionNode.dataset.ip
+      confirmAction('从白名单移除？', `${ip} 移除后可能在下次启动或后台检查时被自动封禁。`, '移除地址', async () => {
+        try {
+          const result = await request('/api/whitelist', { method: 'DELETE', body: JSON.stringify({ ip }) })
+          state.whitelist = result.addresses || []
+          toast(result.message || 'IP 已从白名单移除')
+          renderLoginHistory()
+        } catch (err) { toast(err.message, true) }
+      })
+    }
     if (action === 'auto-block') void changeAutoBlock()
     if (action === 'check-update') void checkForUpdate()
     if (action === 'remove-github-token') confirmAction('删除 GitHub 访问令牌？', '服务器将无法再读取私有仓库的更新。', '删除令牌', () => removeGitHubToken())

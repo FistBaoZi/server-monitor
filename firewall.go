@@ -47,6 +47,11 @@ func (a *app) firewallStatusFor(clientIP netip.Addr, additionalClients []netip.A
 			state.ProtectedIPs = appendUnique(state.ProtectedIPs, client.Unmap().String())
 		}
 	}
+	a.mu.Lock()
+	for ip := range a.whitelistedIPs {
+		state.ProtectedIPs = appendUnique(state.ProtectedIPs, ip.Unmap().String())
+	}
+	a.mu.Unlock()
 	serverIPs := interfaceIPs()
 	for _, ip := range serverIPs {
 		state.ProtectedIPs = appendUnique(state.ProtectedIPs, ip)
@@ -249,7 +254,7 @@ func (a *app) changeFirewall(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Action == "block" {
 		if slices.Contains(state.ProtectedIPs, ip) || ip == state.ClientIP || ip == state.ServerIP {
-			writeError(w, http.StatusConflict, "当前访问地址或服务器地址受保护，不能拉黑。")
+			writeError(w, http.StatusConflict, "当前访问地址、服务器地址或白名单地址受保护，不能拉黑。")
 			return
 		}
 		for _, rule := range state.Rules {

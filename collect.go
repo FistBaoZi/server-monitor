@@ -678,7 +678,7 @@ func detectBruteForce(attempts []LoginAttempt, now time.Time) []BruteForceSource
 		slices.Sort(userList)
 		result = append(result, BruteForceSource{Source: ip, Failures: len(rows), Peak: peak, Successes: successes[ip],
 			RecentFailures: recent, RecentSuccesses: recentSuccesses[ip], Users: userList,
-			LastTime: last.row.Time, AutoEligible: recent >= 5 && recentSuccesses[ip] == 0})
+			LastTime: last.row.Time, AutoEligible: peak >= 5 && successes[ip] == 0})
 	}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Peak != result[j].Peak {
