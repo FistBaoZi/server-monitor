@@ -49,7 +49,8 @@ EOF
 fi
 
 systemctl daemon-reload
-systemctl enable --now server-monitor.service
+systemctl enable server-monitor.service
+systemctl restart server-monitor.service
 systemctl --no-pager --full status server-monitor.service
 
 if [[ $created_password -eq 1 ]]; then
