@@ -61,11 +61,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          head_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/main" --jq .commit.sha)"
-          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "main has advanced, skipping this older build."
-            exit 0
-          fi
           git tag -f latest "$GITHUB_SHA"
           git push --force origin refs/tags/latest
 
