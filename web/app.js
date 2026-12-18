@@ -3,6 +3,9 @@
     filter: '全部', query: '', suspectView: false, busy: false, lastUpdate: '', autoBlock: false,
     nodeId: 'local', local: null, nodes: [] }
   let page = new AbortController()
+  let session = new AbortController()
+  let batch = null
+  const reports = { update: [], whitelist: [] }
   const remote = () => state.nodeId !== 'local'
   const selectedNode = () => remote() ? state.nodes.find(n => n.id === state.nodeId) : state.local
   const resetFilters = () => Object.assign(state, { filter: '全部', query: '', suspectView: false })
@@ -55,9 +58,10 @@
   const percent = usage => usage?.total > 0 ? Math.min(100, Math.max(0, usage.used * 100 / usage.total)) : 0
   const fmtPct = n => `${Number(n || 0).toFixed(1)}%`
   async function request(path, options = {}) {
-    const signal = page.signal
-    if (remote() && !path.startsWith('/api/nodes') && !['/api/session', '/api/login', '/api/logout'].includes(path)) {
-      if (options.method && options.method !== 'GET') throw new Error('远程节点仅支持查看。')
+    const signal = options.signal || page.signal
+    const localOnly = ['/api/session', '/api/login', '/api/logout', '/api/update/latest']
+    if (remote() && !path.startsWith('/api/nodes') && !localOnly.includes(path)) {
+      if (options.method && options.method !== 'GET') throw new Error('此操作需要在目标节点本机执行。')
       path = `/api/nodes/${encodeURIComponent(state.nodeId)}/${path.slice('/api/'.length)}`
     }
     const headers = new Headers(options.headers || {})
@@ -82,6 +86,11 @@
     toastTimer = setTimeout(() => toastNode.classList.remove('show'), 3300)
   }
   function renderSignIn(error = '', username = 'admin') {
+    session.abort()
+    session = new AbortController()
+    batch = null
+    reports.update = []
+    reports.whitelist = []
     page.abort()
     page = new AbortController()
     document.querySelectorAll('.confirm-cover, dialog.node-dialog').forEach(el => el.remove())
@@ -118,8 +127,8 @@
     app.innerHTML = `<div class="app-shell"><aside class="sidebar">
       <div class="side-brand"><div class="brand-mark">${icon('shield')}</div><div><b>烟神殿 · 服务器监控</b><small>SERVER MONITOR</small></div></div>
       <div class="nav-caption">监控面板</div><nav class="nav" aria-label="监控页面">
-        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('firewall', 'UFW 管理', 'firewall')}${navButton('update', '在线更新', 'update')}${navButton('nodes', '节点管理', 'nodes')}
-      </nav><div class="side-bottom"><div class="host-card"><div class="host-label"><i></i>${remote() ? '远程主机 · 只读' : '当前监控主机'}</div><code class="host-name"></code></div><div class="side-footer"><span>Linux · UTC+8</span><button data-action="logout">退出登录</button></div></div>
+        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('whitelist', 'IP 白名单', 'shield')}${navButton('firewall', 'UFW 管理', 'firewall')}${navButton('update', '在线更新', 'update')}${navButton('nodes', '节点管理', 'nodes')}
+      </nav><div class="side-bottom"><div class="host-card"><div class="host-label"><i></i>${remote() ? '远程主机' : '当前监控主机'}</div><code class="host-name"></code></div><div class="side-footer"><span>Linux · UTC+8</span><button data-action="logout">退出登录</button></div></div>
     </aside><main class="main"><header class="topbar"><div class="crumb">监控 / <b>${tabTitle()}</b></div><div class="top-actions">
       <div id="node-picker"></div><button class="icon-button" data-action="refresh" aria-label="刷新" title="刷新">${icon('refresh')}</button>
       <button class="icon-button mobile-logout" data-action="logout" aria-label="退出登录">${icon('logout')}</button></div></header>
@@ -127,7 +136,7 @@
     </main></div>`
     renderAppChrome()
   }
-  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', firewall: 'UFW 管理', update: '在线更新', nodes: '节点管理' })[state.tab] }
+  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', whitelist: 'IP 白名单', firewall: 'UFW 管理', update: '在线更新', nodes: '节点管理' })[state.tab] }
   function pageHead(title, desc, extra = '') {
     return `<div class="page-head"><div><h1>${title}</h1><p>${desc}</p></div><div class="updated">${icon('clock')}北京时间 ${esc(state.lastUpdate || '—')} 更新</div></div>${extra}`
   }
@@ -161,13 +170,23 @@
   function autoControl(enabled) {
     return remote() ? icon('shield') : `<button class="switch" role="switch" aria-label="自动封禁" aria-checked="${!!enabled}" data-action="auto-block"></button>`
   }
+  function autoPolicy() {
+    if (remote() && !state.update?.managementSupported) return '自动封禁条件由远程节点上的服务版本决定。'
+    return '同一 IP 在 SSH 日志样本中累计失败 3 次即封禁。无效账号计入失败，成功登录不清零。白名单和受保护地址除外。'
+  }
+  function managementHint() {
+    if (!remote() || state.update?.management) return ''
+    if (!state.update) return '暂时无法读取节点权限，请刷新重试。'
+    if (!state.update.managementSupported) return '请先登录该节点升级服务，再到「节点管理」开启管理权限。'
+    return '系统令牌仅可查看。请登录该节点，在「节点管理」中开启管理权限。'
+  }
   function renderBoot() {
     const data = state.boot
     if (!data) return renderError('无法读取系统启动日志。')
     const sections = (data.sections || []).map(section => `<details class="history-section" ${section.key === 'events' ? 'open' : ''}><summary>${esc(bootLabels[section.key] || section.key)}<small>${section.lines?.length ? `${section.lines.length} 行` : section.notice ? '查看提示' : '无记录'}</small></summary>
       ${section.notice ? `<p class="history-notice">${esc(section.notice)}</p>` : ''}${section.lines?.length ? `${bootGuides[section.key] ? `<p class="history-notice" style="color:#82979b">${esc(bootGuides[section.key])}</p>` : ''}<pre>${esc(section.lines.join('\n'))}</pre>` : ''}</details>`).join('')
     document.querySelector('#page-content').innerHTML = pageHead('重启排查', '查看最近开关机记录、上次启动日志和可能的异常线索。') +
-      `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会封禁。白名单地址会跳过封禁。默认开启。</small></div></div><section class="panel"><div class="panel-head"><div><h2>系统启动记录</h2><p>${esc(data.host)} · 服务器时区 ${esc(data.timezone || '未知')} · 北京时间 UTC+8</p></div></div><div class="panel-body"><div class="boot-times"><div class="boot-time"><small>最近开机时间</small><b>${esc(data.bootTime || '未获取到')}</b></div><div class="boot-time"><small>服务器当前时间</small><b>${esc(data.serverTime || '未获取到')}</b></div></div>${sections}</div></section>`
+      `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>${autoPolicy()}</small></div></div><section class="panel"><div class="panel-head"><div><h2>系统启动记录</h2><p>${esc(data.host)} · 服务器时区 ${esc(data.timezone || '未知')} · 北京时间 UTC+8</p></div></div><div class="panel-body"><div class="boot-times"><div class="boot-time"><small>最近开机时间</small><b>${esc(data.bootTime || '未获取到')}</b></div><div class="boot-time"><small>服务器当前时间</small><b>${esc(data.serverTime || '未获取到')}</b></div></div>${sections}</div></section>`
   }
   const filters = ['全部', '成功', '失败', '无效账号']
   function attemptMatches(a, query) { return `${a.user} ${a.source}`.toLowerCase().includes(query) }
@@ -189,44 +208,53 @@
       if (trustedIPs.has(ip)) return '<span class="tag success">已信任</span>'
       if (!state.firewall?.active) return '<span class="tag">UFW 不可用</span>'
       if (protectedIPs.has(ip)) return '<span class="tag">受保护</span>'
-      if (remote()) return '—'
+      if (remote() && !state.update?.management) return `<button class="inline-action" disabled title="${esc(managementHint())}">拉黑</button>`
       return `<button class="inline-action" data-action="block" data-ip="${esc(ip)}">拉黑</button>`
     }
     const suspects = (data.suspects || []).filter(a => a.source.toLowerCase().includes(search) || a.users?.some(u => u.toLowerCase().includes(search)))
     const displayRows = state.suspectView ? suspects.map(row => {
       const trusted = trustedIPs.has(row.source)
-      const condition = blocked.has(row.source) ? 'UFW 已有拒绝规则' : trusted ? '白名单，自动封禁已跳过' : row.autoEligible ? '符合启动及后台自动封禁条件' : '样本内有成功登录或失败峰值不足'
+      const condition = blocked.has(row.source) ? 'UFW 已有拒绝规则' : trusted ? '白名单' : protectedIPs.has(row.source) ? '受保护' : row.autoEligible ? '已达到封禁条件' : '未达到封禁条件'
       return `<tr><td class="mono">${esc(row.source)}${trusted ? '<small class="trusted-label">白名单信任</small>' : ''}</td><td><b>${row.failures}</b> / ${row.peak} 次<small class="suspect-activity">近 10 分钟失败 ${row.recentFailures || 0} · 成功 ${row.recentSuccesses || 0} · ${condition}</small></td><td>${esc((row.users || []).join('、') || '—')}</td><td class="mono">${esc(row.lastTime)}</td><td>${ipAction(row.source)}</td></tr>`
     }).join('') : matches.filter(a => state.filter === '全部' || (state.filter === '成功' && a.result === 'accepted') || (state.filter === '失败' && a.result === 'failed') || (state.filter === '无效账号' && a.result === 'invalid')).map(row => {
       const tag = row.result === 'accepted' ? '<span class="tag success">成功</span>' : row.result === 'invalid' ? '<span class="tag invalid">无效账号</span>' : '<span class="tag failed">失败</span>'
       const method = ({ password: '密码', publickey: '公钥', pam: 'PAM', 'keyboard-interactive/pam': '交互式 / PAM' })[row.method] || row.method || '—'
       const action = ipAction(row.source)
-      return `<tr><td class="mono">${esc(row.time)}</td><td>${esc(row.user || '—')}</td><td class="mono">${esc(row.source || '—')}</td><td>${esc(method)}</td><td>${tag}</td><td>${action}</td></tr>`
+      return `<tr><td class="mono">${esc(row.source || '—')}</td><td>${esc(row.user || '—')}</td><td class="mono">${esc(row.time)}</td><td>${esc(method)}</td><td>${tag}</td><td>${action}</td></tr>`
     }).join('')
     const suspectLabel = `疑似来源 ${suspects.length}`
     const rowCount = state.suspectView ? suspects.length : matches.length
     const sourceText = data.source ? `${esc(data.source)} · ` : ''
     const autoStatus = data.autoBlockError
       ? `<p class="auto-status error" role="alert">后台检查失败 ${data.autoBlockCheckedAt ? `· ${esc(data.autoBlockCheckedAt)}` : ''} · ${esc(data.autoBlockError)}</p>`
-      : `<p class="auto-status" role="status">${data.autoBlockCheckedAt ? `最近后台检查 ${esc(data.autoBlockCheckedAt)} · ` : ''}${esc(data.autoBlockMessage || '后台每 30 秒检查，无需保持此页面打开。')}</p>`
-    const whitelistForm = remote() ? '' : `<form id="whitelist-form" class="whitelist-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" required><button class="secondary" type="submit">加入白名单</button></form>`
-    const addresses = [...trustedIPs].map(ip => `<span class="whitelist-item"><code>${esc(ip)}</code>${remote() ? '' : `<button type="button" data-action="remove-whitelist" data-ip="${esc(ip)}" aria-label="移除 ${esc(ip)}">移除</button>`}</span>`).join('')
-    document.querySelector('#page-content').innerHTML = pageHead('SSH 登录', remote() ? '查看远程节点的登录尝试、可疑来源和封禁状态。' : '查看登录尝试和高频失败来源。拉黑会拒绝该 IP 访问服务器的所有入站端口。') +
-      `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>服务启动时及后台每 30 秒检查日志样本。任意 10 分钟内失败至少 5 次、样本内没有成功登录记录的来源会自动封禁。无效账号也计入失败。白名单地址不会被自动或手动封禁。</small></div></div>${autoStatus}
-      <section class="panel whitelist-panel"><div class="panel-head"><div><h2>可信 IP 白名单</h2><p>自动检查和手动拉黑都会跳过这些地址。</p></div><span class="rule-count">${trustedIPs.size} 个地址</span></div><div class="panel-body">${whitelistForm}<div class="whitelist-list">${addresses || '<small class="whitelist-empty">尚未添加可信地址。</small>'}</div></div></section>
+      : `<p class="auto-status" role="status">${data.autoBlockCheckedAt ? `最近后台检查 ${esc(data.autoBlockCheckedAt)} · ` : ''}${esc(data.autoBlockMessage || '后台自动检查，无需保持此页面打开。')}</p>`
+    document.querySelector('#page-content').innerHTML = pageHead('SSH 登录', '查看登录尝试和疑似来源。拉黑会拒绝该 IP 访问所选节点的所有入站端口。') +
+      `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>${autoPolicy()}</small></div></div>${autoStatus}
+      ${managementHint() ? `<p class="history-notice">${managementHint()}</p>` : ''}
       ${state.firewall?.notice ? `<p class="history-notice">${esc(state.firewall.notice)}</p>` : ''}
       ${data.notice ? `<p class="history-notice">${esc(data.notice)}</p>` : ''}<div class="toolbar"><div class="segmented">${filters.map(name => `<button data-filter="${name}" class="${!state.suspectView && state.filter === name ? 'active' : ''}">${name}</button>`).join('')}<button data-action="suspects" class="${state.suspectView ? 'active' : ''}">${suspectLabel}</button></div><input class="search-input" type="search" aria-label="搜索用户名或 IP" placeholder="搜索账号或 IP" value="${esc(state.query)}"></div>
-      <div class="section-title" style="margin-top:0"><small>${sourceText}${state.suspectView ? '疑似项按日志样本中任意 10 分钟失败峰值统计。' : '最多显示最近 200 次登录尝试。失败包括无效账号。'}</small><small>${rowCount} 条</small></div>
-      <div class="table-wrap"><table class="data-table"><thead><tr>${state.suspectView ? '<th>来源 IP</th><th>失败总数 / 10 分钟峰值</th><th>尝试账号</th><th>最近失败（北京时间）</th><th>操作</th>' : '<th>登录时间（北京时间）</th><th>账号</th><th>来源 IP</th><th>认证方式</th><th>结果</th><th>操作</th>'}</tr></thead><tbody>${displayRows || `<tr><td class="table-empty" colspan="6">${state.suspectView ? '近期没有达到标记条件的来源。' : '没有符合条件的 SSH 登录记录。'}</td></tr>`}</tbody></table></div>`
+      <div class="section-title" style="margin-top:0"><small>${sourceText}${state.suspectView ? '按来源累计失败次数，10 分钟峰值仅供参考。' : '最多显示最近 200 次登录尝试。失败包括无效账号。'}</small><small>${rowCount} 条</small></div>
+      <div class="table-wrap"><table class="data-table ssh-table"><thead><tr>${state.suspectView ? '<th>来源 IP</th><th>失败总数 / 10 分钟峰值</th><th>尝试账号</th><th>最近失败（北京时间）</th><th>操作</th>' : '<th>来源 IP</th><th>账号</th><th>登录时间（北京时间）</th><th>认证方式</th><th>结果</th><th>操作</th>'}</tr></thead><tbody>${displayRows || `<tr><td class="table-empty" colspan="6">${state.suspectView ? '近期没有达到标记条件的来源。' : '没有符合条件的 SSH 登录记录。'}</td></tr>`}</tbody></table></div>`
     const input = document.querySelector('.search-input')
     input.addEventListener('input', event => { state.query = event.target.value; renderLoginHistory(); const next = document.querySelector('.search-input'); next.focus(); next.setSelectionRange(next.value.length, next.value.length) })
+  }
+  function renderWhitelist() {
+    const trustedIPs = new Set(state.whitelist)
+    const whitelistForm = remote() ? '' : `<form id="whitelist-form" class="whitelist-form"><input class="ip-input" name="ip" aria-label="可信 IP" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" required><button class="primary" type="submit">加入白名单</button></form>`
+    const addresses = [...trustedIPs].map(ip => `<span class="whitelist-item"><code>${esc(ip)}</code>${remote() ? '' : `<button type="button" data-action="remove-whitelist" data-ip="${esc(ip)}" aria-label="移除 ${esc(ip)}">移除</button>`}</span>`).join('')
+    document.querySelector('#page-content').innerHTML = pageHead('IP 白名单', remote() ? '查看该节点的白名单。切回本机可向其他节点同步地址。' : '请先添加常用的管理 IP，避免 SSH 登录失败后被封禁。') +
+      `<section class="panel whitelist-panel"><div class="panel-head"><div><h2>可信 IP 白名单</h2><p>自动和手动封禁都会跳过这些地址。添加时会尝试解除本应用的封禁，保留外部 UFW 规则。</p></div><span class="rule-count">${trustedIPs.size} / 256</span></div><div class="panel-body">${whitelistForm}<div class="whitelist-list">${addresses || '<small class="whitelist-empty">尚未添加可信地址。</small>'}</div></div></section>` +
+      batchPanel('whitelist')
+    if (batch) document.querySelectorAll('#whitelist-form button, [data-action="remove-whitelist"]').forEach(b => { b.disabled = true })
     document.querySelector('#whitelist-form')?.addEventListener('submit', async event => {
       event.preventDefault()
+      if (batch) return
       const form = new FormData(event.currentTarget)
       const button = event.currentTarget.querySelector('button')
       button.disabled = true
       try {
         const result = await request('/api/whitelist', { method: 'POST', body: JSON.stringify({ ip: form.get('ip') }) })
+        reports.whitelist = []
         state.whitelist = result.addresses || []
         toast(result.message || 'IP 已加入白名单')
         await loadTab(true)
@@ -242,7 +270,7 @@
     document.querySelector('#page-content').innerHTML = pageHead('UFW 管理', remote() ? '查看远程节点的入站封禁和规则顺序。' : '查看服务器防火墙规则，或管理本工具添加的单 IP 封禁。') +
       `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>UFW ${active ? '已启用' : '不可用'}</b><small>${esc(data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`)}</small></div><span class="rule-count">${rules.length} 条 IP 规则</span></div>
       <section class="panel"><div class="panel-head"><div><h2>单 IP 入站封禁</h2><p>封禁会拒绝目标 IP 访问所有端口和协议，操作前请核对地址。</p></div><button class="secondary" data-action="refresh">${icon('refresh')}刷新</button></div><div class="panel-body">
-      ${remote() ? '' : `<form class="manual-ban" id="ban-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" ${active ? '' : 'disabled'}><button class="danger-button" type="submit" ${active ? '' : 'disabled'}>添加封禁</button></form>`}
+      ${managementHint() ? `<p class="history-notice">${managementHint()}</p>` : `<form class="manual-ban" id="ban-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" ${active ? '' : 'disabled'}><button class="danger-button" type="submit" ${active ? '' : 'disabled'}>添加封禁</button></form>`}
       ${active ? '' : `<p class="history-notice">${esc(data.notice || 'UFW 未处于启用状态，写入操作已停用。')}</p>`}
       <div class="table-wrap"><table class="data-table"><thead><tr><th>来源 IP</th><th>规则来源</th><th>规则状态</th><th>操作</th></tr></thead><tbody>${rows || '<tr><td class="table-empty" colspan="4">未发现单 IP 全端口封禁规则。</td></tr>'}</tbody></table></div>
       <details class="history-section" style="margin-top:15px"><summary>UFW 规则原文<small>${data.lines?.length || 0} 行</small></summary><pre>${esc((data.lines || []).join('\n') || '暂无规则输出')}</pre></details>
@@ -250,14 +278,89 @@
     document.querySelector('#ban-form')?.addEventListener('submit', event => {
       event.preventDefault()
       const ip = new FormData(event.currentTarget).get('ip')?.trim()
-      if (ip) confirmAction('拉黑此 IP？', `${ip} 将无法访问服务器的全部入站端口和协议。`, '确认拉黑', () => changeFirewall('block', ip))
+      if (ip) confirmAction('拉黑此 IP？', `${ip} 将无法访问「${selectedNode()?.name || "本机"}」的全部入站端口和协议。`, '确认拉黑', () => changeFirewall('block', ip))
     })
+  }
+  function batchPanel(kind) {
+    if (remote() || !state.nodes.length) return ''
+    const update = kind === 'update'
+    const count = state.nodes.length + (update ? 1 : 0)
+    const disabled = batch || (update ? state.updateCheck?.pending : !state.whitelist.length)
+    const rows = reports[kind].map(row => `<div class="node-row">
+      <div class="node-symbol">${icon(row.local ? 'network' : 'nodes')}</div>
+      <div class="node-info"><strong>${esc(row.name)}${row.local ? ' · 本机' : ''}</strong>
+      ${row.message ? `<small>${esc(row.message)}</small>` : ''}</div>
+      <span class="tag ${row.style || ''}">${row.status}</span></div>`).join('')
+    return `<section class="panel node-panel" id="batch-panel">
+      <div class="panel-head"><div><h2>${update ? '所有节点' : '同步到远程节点'} <span class="rule-count">${count}</span></h2>
+      <p>${update ? '各节点自行检查最新构建，发现新版本时启动更新。本机最后执行。' : '将本机白名单合并到其他节点。保留各节点原有地址，移除操作不同步。'}</p>
+      <p>${batch ? '任务进行中，请保持此页面打开。' : '请在目标节点的「节点管理」中开启管理权限。'}</p></div>
+      <button class="primary" data-action="batch" ${disabled ? 'disabled' : ''}>${icon(update ? 'update' : 'refresh')}${batch === kind ? '处理中…' : update ? '一键更新所有节点' : '同步到所有节点'}</button></div>
+      <div aria-live="polite">${rows}</div></section>`
+  }
+  function confirmBatch() {
+    if (batch || remote() || state.busy) return
+    const kind = state.tab
+    const targets = [...state.nodes]
+    if (kind === 'update') targets.push(state.local)
+    const detail = kind === 'update'
+      ? `将检查 ${targets.length} 个节点，有更新的服务会短暂重启。即使部分节点失败，也会继续处理其他节点，最后更新本机。`
+      : `将本机的 ${state.whitelist.length} 个可信地址合并到 ${targets.length} 个节点，并尝试解除这些地址由本应用添加的封禁。各节点原有地址都会保留。`
+    confirmAction(kind === 'update' ? '更新所有节点？' : '同步 IP 白名单？', detail, kind === 'update' ? '开始更新' : '开始同步', () => runBatch(kind, targets))
+  }
+  async function runBatch(kind, targets) {
+    if (batch || remote()) return
+    const signal = session.signal
+    batch = kind
+    const update = kind === 'update'
+    const rows = reports[kind] = targets.map(node => ({ id: node.id, name: node.name, local: node.id === 'local', status: '等待中' }))
+    function refreshBatch() {
+      if (signal.aborted || remote()) return
+      const panel = document.querySelector('#batch-panel')
+      if (panel) panel.outerHTML = batchPanel(state.tab)
+      document.querySelectorAll('#whitelist-form button, [data-action="remove-whitelist"], [data-action="install-update"], [data-action="check-update"]').forEach(button => { button.disabled = !!batch })
+    }
+    async function processNode(row) {
+      if (signal.aborted) return
+      row.status = update ? '检查中' : '同步中'
+      refreshBatch()
+      const base = row.local ? '/api/' : `/api/nodes/${encodeURIComponent(row.id)}/`
+      try {
+        const result = await request(base + (update ? 'update/latest' : 'whitelist/sync'), { method: 'POST', body: '{}', signal })
+        if (update ? typeof result.started !== 'boolean' : !Number.isInteger(result.added)) throw new Error('未收到有效的节点操作结果，请刷新核对。')
+        row.status = update ? result.started ? '已启动' : '已是最新' : '已同步'
+        row.message = update ? result.started ? `构建 ${result.currentBuild} → ${result.latestBuild}，重启后请核对版本。` : `构建 ${result.currentBuild}` : result.message
+        row.style = 'success'
+        if (row.local && result.started) {
+          if (!remote()) state.updateCheck = { ...result, pending: true }
+          if (!remote() && state.tab === 'update') renderUpdate()
+        }
+      } catch (err) {
+        if (signal.aborted) return
+        row.status = '失败'
+        row.message = err.message
+        row.style = 'failed'
+      }
+      refreshBatch()
+    }
+    // Keep the hub available until every remote request has returned.
+    const queue = rows.filter(row => !row.local)
+    async function worker() {
+      while (queue.length && !signal.aborted) await processNode(queue.shift())
+    }
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker))
+    if (update) await processNode(rows.at(-1))
+    if (signal.aborted) return
+    batch = null
+    refreshBatch()
+    const failed = rows.filter(row => row.style === 'failed').length
+    toast(`${update ? '更新请求' : '白名单同步'}已处理，共 ${rows.length} 个节点，失败 ${failed} 个。`, failed > 0)
   }
   function renderUpdate() {
     const data = state.update || {}
     if (remote()) {
-      document.querySelector('#page-content').innerHTML = pageHead('在线更新', '远程节点仅提供版本信息。') +
-        `<div class="update-result"><b>当前构建 ${esc(data.currentBuild)}</b><p>如需安装更新，请登录该节点。</p></div>`
+      document.querySelector('#page-content').innerHTML = pageHead('在线更新', '切回本机后，可一键更新所有节点。') +
+        `<div class="update-result"><b>当前构建 ${esc(data.currentBuild)}</b><p>${managementHint() || '该节点允许主节点发起更新。'}</p></div>`
       return
     }
     const check = state.updateCheck
@@ -266,10 +369,11 @@
       : check?.pending
         ? `<div class="update-result available"><div><b>更新任务已启动</b><p>systemd 正在下载、校验并安装构建 ${esc(check.latestBuild)}，服务完成重启后可重新登录确认状态。</p></div><span class="loader"></span></div>`
       : check?.available
-        ? `<div class="update-result available"><div><b>发现新构建 ${esc(check.latestBuild)}</b><p>${esc(check.notes || 'GitHub latest Release 已提供当前服务器架构的更新。')}</p></div><button class="primary" data-action="install-update" data-build="${esc(check.latestBuild)}">安装并重启服务</button></div>`
+        ? `<div class="update-result available"><div><b>发现新构建 ${esc(check.latestBuild)}</b><p>${esc(check.notes || 'GitHub latest Release 已提供当前服务器架构的更新。')}</p></div><button class="primary" data-action="install-update" ${batch ? 'disabled' : ''} data-build="${esc(check.latestBuild)}">安装并重启服务</button></div>`
       : `<div class="update-result"><b>${check?.latestBuild ? `当前已是最新构建 ${esc(check.currentBuild)}` : `当前构建 ${esc(check?.currentBuild || data.currentBuild || '开发版')}`}</b><p>${esc(check?.notes || '当前没有可用的新构建。')}</p></div>`
     document.querySelector('#page-content').innerHTML = pageHead('在线更新', '检查并安装 FistBaoZi/server-monitor 公开仓库中的最新构建。') +
-      `<section class="panel update-panel"><div class="panel-head"><div><h2>最新构建</h2><p>自动跟随公开仓库的 latest Release，无需配置访问令牌。</p></div><button class="secondary" data-action="check-update">${icon('refresh')}检查更新</button></div><div class="panel-body">${result}<p class="update-warning">安装会下载对应服务器架构的程序，校验 GitHub 附件 SHA-256，通过受限系统辅助程序替换文件并重启服务。失败时会尝试回滚。</p></div></section>`
+      `<section class="panel update-panel"><div class="panel-head"><div><h2>本机更新</h2><p>自动跟随公开仓库的 latest Release，无需配置访问令牌。</p></div><button class="secondary" data-action="check-update" ${batch ? 'disabled' : ''}>${icon('refresh')}检查更新</button></div><div class="panel-body">${result}<p class="update-warning">安装会下载对应服务器架构的程序，校验 GitHub 附件 SHA-256，通过受限系统辅助程序替换文件并重启服务。失败时会尝试回滚。</p></div></section>` +
+      batchPanel('update')
   }
   async function checkForUpdate() {
     try {
@@ -335,7 +439,7 @@
     const options = [local, ...state.nodes].map(n =>
       `<option value="${esc(n.id)}" ${n.id === state.nodeId ? 'selected' : ''}>${esc(n.name)}${n.id === 'local' ? ' · 本机' : ''}</option>`).join('')
     picker.innerHTML = `<label class="node-select">${icon('nodes')}<select aria-label="切换监控节点">${options}</select>${icon('chevron')}</label>
-      ${remote() ? '<span class="tag invalid">只读</span>' : ''}`
+      ${remote() ? `<span class="tag ${state.update?.management ? 'success' : ''}">${state.update ? state.update.management ? '可管理' : '只读' : '远程'}</span>` : ''}`
     picker.querySelector('select').addEventListener('change', event => selectNode(event.target.value))
   }
   function renderNodes() {
@@ -352,16 +456,18 @@
         <button class="secondary" data-node-action="edit">${here ? '重命名' : '编辑'}</button>
         ${here ? '' : '<button class="danger-button" data-node-action="remove">移除</button>'}</div></div>`
     }).join('')
-    document.querySelector('#page-content').innerHTML = pageHead('节点管理', '通过右上角切换监控节点。远程节点仅支持查看。') +
+    document.querySelector('#page-content').innerHTML = pageHead('节点管理', '通过右上角切换节点。要远程操作，请先登录目标服务器，在本页开启该服务器的管理权限。') +
       `<section class="panel node-panel"><div class="panel-head"><div><h2>监控节点 <span class="rule-count">${state.nodes.length + 1}</span></h2>
       <p>在被监控服务器上生成系统令牌，然后在这里添加节点。</p></div>
       <button class="primary" data-node-action="add">${icon('plus')}添加节点</button></div>${rows}</section>
       <section class="panel node-panel"><div class="panel-head"><div><h2>本机系统令牌</h2>
-      <p>供其他服务器读取「${esc(local.name)}」的监控数据。只在需要被其他节点查看时生成。</p></div></div>
-      <div class="node-row"><div class="node-symbol">${icon('lock')}</div><div class="node-info"><strong>${local.tokenEnabled ? '已启用只读访问' : '未生成令牌'}</strong>
-      <small>${local.tokenEnabled ? '重新生成或撤销后，旧令牌会立即失效。' : '生成后仅显示一次，请及时复制。'}</small></div>
+      <p>供其他服务器访问「${esc(local.name)}」。新令牌默认为只读。</p></div></div>
+      <div class="node-row"><div class="node-symbol">${icon('lock')}</div><div class="node-info"><strong>${local.tokenEnabled ? local.management ? '已开启管理权限' : '已启用只读访问' : '未生成令牌'}</strong>
+      <small>${local.tokenEnabled ? '重新生成或撤销后，旧令牌立即失效，管理权限关闭。' : '生成后仅显示一次，请及时复制。'}</small></div>
       <div class="node-actions"><button class="secondary" data-node-action="generate">${local.tokenEnabled ? '重新生成' : '生成系统令牌'}</button>
-      ${local.tokenEnabled ? '<button class="danger-button" data-node-action="revoke">撤销</button>' : ''}</div></div></section>`
+      ${local.tokenEnabled ? '<button class="danger-button" data-node-action="revoke">撤销</button>' : ''}</div></div>
+      ${local.tokenEnabled ? `<div class="node-row"><button class="switch" role="switch" aria-checked="${!!local.management}" aria-label="管理权限" data-node-action="management"></button>
+      <div class="node-info"><strong>管理权限</strong><small>允许持有本机令牌的服务器拉黑单个 IP、合并白名单和启动本机更新。</small></div></div>` : ''}</section>`
   }
   function nodeDialog(title, body) {
     const dialog = document.createElement('dialog')
@@ -427,10 +533,11 @@
       }
     }
   }
-  async function changeNodeAccess(path, method) {
+  async function changeNodeAccess(path, method, body = {}) {
     try {
-      const result = await request('/api/nodes/' + path, { method, body: '{}' })
+      const result = await request('/api/nodes/' + path, { method, body: JSON.stringify(body) })
       if (result.token) showToken(result.token)
+      else if (method === 'PUT') toast(body.management ? '本机令牌已开启管理权限' : '本机令牌已恢复只读')
       else toast(path === 'token' ? '系统令牌已撤销' : '节点已移除')
       await loadTab(true)
     } catch (err) { if (err.name !== 'AbortError') toast(err.message, true) }
@@ -443,6 +550,9 @@
       case 'add': return editNode()
       case 'edit': return editNode(node)
       case 'remove': return confirmAction('移除节点？', `从本机列表移除「${node.name}」及其令牌，远端服务将继续运行。`, '移除', () => changeNodeAccess(id, 'DELETE'))
+      case 'management':
+        if (state.local.management) return changeNodeAccess('token', 'PUT', { management: false })
+        return confirmAction('开启本机管理权限？', '所有持有本机系统令牌的服务器都能在本机拉黑 IP、合并白名单和启动更新。请确认令牌仅交给可信的管理端。', '开启管理权限', () => changeNodeAccess('token', 'PUT', { management: true }))
       case 'generate':
         if (!state.local.tokenEnabled) {
           button.disabled = true
@@ -451,6 +561,9 @@
         return confirmAction('重新生成本机系统令牌？', '旧令牌将立即失效。请在使用它的管理服务器上更新令牌。', '重新生成', () => changeNodeAccess('token', 'POST'))
       case 'revoke': return confirmAction('撤销本机系统令牌？', '使用此令牌的服务器将无法再查看本机。', '确认撤销', () => changeNodeAccess('token', 'DELETE'))
     }
+  }
+  function nodeAccess() {
+    return remote() ? request('/api/update/status').catch(() => null) : null
   }
   async function loadTab(force = false) {
     if (state.busy && !force) return
@@ -467,27 +580,42 @@
         state.lastUpdate = state.metrics.time
         renderLive()
       } else if (state.tab === 'boot') {
-        state.boot = await request('/api/boot-history')
+        const [boot, access] = await Promise.all([request('/api/boot-history'), nodeAccess()])
+        if (signal.aborted) return
+        if (remote()) state.update = access
+        state.boot = boot
         state.autoBlock = state.boot.autoBlock
         state.lastUpdate = beijingNow()
         renderBoot()
       } else if (state.tab === 'login') {
-        const [history, whitelist, firewall] = await Promise.all([
+        const [history, whitelist, firewall, access] = await Promise.all([
           request('/api/login-history'), request('/api/whitelist'),
-          request('/api/firewall').catch(err => ({ active: false, notice: err.message }))
+          request('/api/firewall').catch(err => ({ active: false, notice: err.message })),
+          nodeAccess()
         ])
         if (signal.aborted) return
+        if (remote()) state.update = access
         state.login = history
         state.whitelist = whitelist.addresses || []
         state.firewall = firewall
         state.autoBlock = history.autoBlock
         state.lastUpdate = beijingNow()
         renderLoginHistory()
+      } else if (state.tab === 'whitelist') {
+        if (!remote()) await readNodes()
+        const whitelist = await request('/api/whitelist')
+        state.whitelist = whitelist.addresses || []
+        state.lastUpdate = beijingNow()
+        renderWhitelist()
       } else if (state.tab === 'firewall') {
-        state.firewall = await request('/api/firewall')
+        const [firewall, access] = await Promise.all([request('/api/firewall'), nodeAccess()])
+        if (signal.aborted) return
+        if (remote()) state.update = access
+        state.firewall = firewall
         state.lastUpdate = beijingNow()
         renderFirewall()
       } else if (state.tab === 'update') {
+        if (!remote()) await readNodes()
         state.update = await request('/api/update/status')
         state.lastUpdate = beijingNow()
         renderUpdate()
@@ -495,7 +623,6 @@
         await readNodes()
         if (signal.aborted) return
         state.lastUpdate = beijingNow()
-        renderPicker()
         renderNodes()
       }
       renderAppChrome()
@@ -508,8 +635,8 @@
     const label = document.querySelector('.host-name')
     label.textContent = host || selectedNode()?.host || selectedNode()?.url || '正在读取主机信息'
     label.title = label.textContent
-    document.querySelector('.host-label').lastChild.textContent = remote() ? '远程主机 · 只读' : '当前监控主机'
-    if (!document.querySelector('#node-picker select')) renderPicker()
+    document.querySelector('.host-label').lastChild.textContent = remote() ? '远程主机' : '当前监控主机'
+    if (state.tab !== 'live' || !document.querySelector('#node-picker select')) renderPicker()
   }
   function beijingNow() { return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(new Date()) }
   function confirmAction(title, detail, label, action) {
@@ -522,7 +649,8 @@
   }
   async function changeFirewall(action, ip) {
     try {
-      const result = await request('/api/firewall', { method: 'POST', body: JSON.stringify({ action, ip }) })
+      const path = remote() ? `/api/nodes/${encodeURIComponent(state.nodeId)}/firewall` : '/api/firewall'
+      const result = await request(path, { method: 'POST', body: JSON.stringify({ action, ip }) })
       state.firewall = result.state || result
       state.lastUpdate = beijingNow()
       if (state.tab === 'login') renderLoginHistory()
@@ -559,11 +687,13 @@
     if (action === 'refresh') void refreshCurrent()
     if (action === 'logout') void logout()
     if (action === 'suspects') { state.suspectView = !state.suspectView; renderLoginHistory() }
-    if (action === 'remove-whitelist') {
+    if (action === 'batch') return confirmBatch()
+    if (action === 'remove-whitelist' && !batch) {
       const ip = actionNode.dataset.ip
       confirmAction('从白名单移除？', `${ip} 移除后可能在下次启动或后台检查时被自动封禁。`, '移除地址', async () => {
         try {
           const result = await request('/api/whitelist', { method: 'DELETE', body: JSON.stringify({ ip }) })
+          reports.whitelist = []
           state.whitelist = result.addresses || []
           toast(result.message || 'IP 已从白名单移除')
           await loadTab(true)
@@ -571,12 +701,12 @@
       })
     }
     if (action === 'auto-block') void changeAutoBlock()
-    if (action === 'check-update') void checkForUpdate()
-    if (action === 'install-update') confirmAction('安装最新构建？', '监控服务会短暂重启，更新期间页面连接可能中断。', '开始更新', () => installUpdate(actionNode.dataset.build))
+    if (action === 'check-update' && !batch) void checkForUpdate()
+    if (action === 'install-update' && !batch) confirmAction('安装最新构建？', '监控服务会短暂重启，更新期间页面连接可能中断。', '开始更新', () => installUpdate(actionNode.dataset.build))
     if (action === 'block') {
       const ip = actionNode.dataset.ip
       const successes = state.login?.attempts?.filter(a => a.source === ip && a.result === 'accepted').length || 0
-      confirmAction('拉黑此 IP？', `${ip} 将被拒绝访问服务器的全部入站端口和协议。${successes ? `近期有 ${successes} 次成功登录记录，请先确认该来源不会影响正常使用。` : ''}`, '确认拉黑', () => changeFirewall('block', ip))
+      confirmAction('拉黑此 IP？', `${ip} 将被拒绝访问「${selectedNode()?.name || "本机"}」的全部入站端口和协议。${successes ? `近期有 ${successes} 次成功登录记录，请先确认该来源不会影响正常使用。` : ''}`, '确认拉黑', () => changeFirewall('block', ip))
     }
     if (action === 'unblock') {
       const ip = actionNode.dataset.ip
@@ -584,6 +714,7 @@
     }
   })
   async function logout() {
+    session.abort()
     try { await request('/api/logout', { method: 'POST', body: '{}' }) } catch (_) {}
     renderSignIn()
   }

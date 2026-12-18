@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -38,9 +39,10 @@ type savedNode struct {
 }
 
 type nodeSettings struct {
-	LocalName string      `json:"localName,omitempty"`
-	TokenHash string      `json:"tokenHash,omitempty"`
-	Nodes     []savedNode `json:"nodes"`
+	LocalName  string      `json:"localName,omitempty"`
+	TokenHash  string      `json:"tokenHash,omitempty"`
+	Management bool        `json:"management,omitempty"`
+	Nodes      []savedNode `json:"nodes"`
 }
 
 func (a *app) readNodes() (nodeSettings, error) {
@@ -119,10 +121,15 @@ func validNodeToken(token string) bool {
 	return err == nil
 }
 
-func (a *app) serveNodeRead(w http.ResponseWriter, r *http.Request, resource string) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		writeError(w, http.StatusMethodNotAllowed, "节点仅支持查看监控数据。")
+type nodeUpdateStatus struct {
+	updateState
+	Management          bool `json:"management"`
+	ManagementSupported bool `json:"managementSupported"`
+}
+
+func (a *app) serveNodeRequest(w http.ResponseWriter, r *http.Request, resource string) {
+	if r.Method != http.MethodGet && (r.Method != http.MethodPost || !nodeActionAllowed(resource)) {
+		writeError(w, http.StatusMethodNotAllowed, "节点不支持此操作。")
 		return
 	}
 	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -136,6 +143,20 @@ func (a *app) serveNodeRead(w http.ResponseWriter, r *http.Request, resource str
 	}
 	if subtle.ConstantTimeCompare([]byte(nodeDigest(token)), []byte(settings.TokenHash)) != 1 {
 		writeError(w, http.StatusUnauthorized, "系统令牌无效。")
+		return
+	}
+	if r.Method == http.MethodPost {
+		if !settings.Management {
+			writeError(w, http.StatusForbidden, "系统令牌仅有只读权限，请在被管理节点开启管理权限。")
+			return
+		}
+		a.applyNodeAction(w, r, resource)
+		return
+	}
+	if resource == "update/status" {
+		writeJSON(w, http.StatusOK, nodeUpdateStatus{
+			updateState: a.getUpdateState(), Management: settings.Management, ManagementSupported: true,
+		})
 		return
 	}
 	if !a.readMonitor(w, r, resource) {
@@ -162,10 +183,27 @@ func (a *app) manageNodes(w http.ResponseWriter, r *http.Request) {
 			nodes[i] = n.nodeInfo
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"local": map[string]any{"id": "local", "name": name, "host": host, "tokenEnabled": settings.TokenHash != ""},
+			"local": map[string]any{"id": "local", "name": name, "host": host, "tokenEnabled": settings.TokenHash != "", "management": settings.Management && settings.TokenHash != ""},
 			"nodes": nodes,
 		})
 		return
+	case path == "/token" && r.Method == http.MethodPut:
+		var body struct {
+			Management *bool `json:"management"`
+		}
+		if decodeJSON(w, r, &body) != nil || body.Management == nil {
+			writeError(w, http.StatusBadRequest, "请明确选择是否允许管理。")
+			return
+		}
+		if !a.changeNodes(w, func(s *nodeSettings) error {
+			if s.TokenHash == "" {
+				return errors.New("请先生成本机系统令牌。")
+			}
+			s.Management = *body.Management
+			return nil
+		}) {
+			return
+		}
 	case path == "/token" && (r.Method == http.MethodPost || r.Method == http.MethodDelete):
 		var token, digest string
 		if r.Method == http.MethodPost {
@@ -177,7 +215,11 @@ func (a *app) manageNodes(w http.ResponseWriter, r *http.Request) {
 			}
 			digest = nodeDigest(token)
 		}
-		if !a.changeNodes(w, func(s *nodeSettings) error { s.TokenHash = digest; return nil }) {
+		if !a.changeNodes(w, func(s *nodeSettings) error {
+			s.TokenHash = digest
+			s.Management = false
+			return nil
+		}) {
 			return
 		}
 		if token != "" {
@@ -203,15 +245,21 @@ func (a *app) manageNodes(w http.ResponseWriter, r *http.Request) {
 			node = settings.Nodes[i]
 		}
 		switch {
+		case proxy && r.Method == http.MethodPost && id != "local" && nodeActionAllowed(resource):
+			a.sendNodeAction(w, r, node, resource)
+			return
 		case proxy && r.Method == http.MethodGet && id != "local":
 			target := nodeResult(resource)
 			if target == nil {
 				writeError(w, http.StatusNotFound, "该节点接口不可用。")
 				return
 			}
-			if err := a.fetchNode(r.Context(), node, resource, target); err != nil {
+			if err := a.fetchNode(r.Context(), node, resource, nil, target); err != nil {
 				writeError(w, http.StatusBadGateway, err.Error())
 				return
+			}
+			if state, ok := target.(*FirewallState); ok {
+				a.protectNodeFirewall(r, state)
 			}
 			writeJSON(w, http.StatusOK, target)
 			return
@@ -310,7 +358,7 @@ func (a *app) verifyNode(w http.ResponseWriter, r *http.Request, node savedNode)
 		writeError(w, http.StatusBadRequest, "请填写完整的节点系统令牌。")
 		return false
 	}
-	if err := a.fetchNode(r.Context(), node, "update/status", &updateState{}); err != nil {
+	if err := a.fetchNode(r.Context(), node, "update/status", nil, &nodeUpdateStatus{}); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return false
 	}
@@ -330,7 +378,7 @@ func nodeResult(resource string) any {
 	case "whitelist":
 		return &trustedIPFile{}
 	case "update/status":
-		return &updateState{}
+		return &nodeUpdateStatus{}
 	}
 	return nil
 }
@@ -390,14 +438,26 @@ var defaultNodeTransport = &http.Transport{
 	IdleConnTimeout:        60 * time.Second,
 }
 
-func (a *app) fetchNode(ctx context.Context, node savedNode, resource string, result any) error {
+func (a *app) fetchNode(ctx context.Context, node savedNode, resource string, payload, result any) error {
 	origin, err := nodeOrigin(node.URL)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/api/node/"+resource, nil)
+	method := http.MethodGet
+	var reader io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return errors.New("节点请求无效。")
+		}
+		method, reader = http.MethodPost, bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, origin+"/api/node/"+resource, reader)
 	if err != nil {
 		return errors.New("节点地址无效。")
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Authorization", "Bearer "+node.Token)
 	req.Header.Set("Accept", "application/json")
@@ -414,12 +474,8 @@ func (a *app) fetchNode(ctx context.Context, node savedNode, resource string, re
 		return errors.New("连接节点失败，请检查地址、HTTPS 证书和网络。")
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return errors.New("节点拒绝访问，请检查系统令牌。")
-	case http.StatusOK:
-	default:
-		return errors.New("节点访问失败，请检查服务版本和地址。")
+	if resp.StatusCode != http.StatusOK && !(resp.StatusCode == http.StatusAccepted && method == http.MethodPost && resource == "update/latest") {
+		return nodeResponseError(resp.StatusCode, method, resource)
 	}
 	invalid := errors.New("节点返回的监控数据无效。")
 	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -433,8 +489,27 @@ func (a *app) fetchNode(ctx context.Context, node savedNode, resource string, re
 	}
 	// Reject unrelated JSON, including generic success/error wrappers.
 	switch v := result.(type) {
-	case *updateState:
+	case *nodeUpdateStatus:
 		if _, err := strconv.ParseUint(v.Current, 10, 64); err != nil {
+			return invalid
+		}
+	case *nodeBlockResult:
+		request, ok := payload.(nodeBlockRequest)
+		if !ok || v.State.Host == "" || !v.State.Active || v.Message == "" || !slices.ContainsFunc(v.State.Rules, func(rule FirewallRule) bool {
+			return rule.Source == request.IP
+		}) {
+			return invalid
+		}
+	case *nodeSyncResult:
+		request, ok := payload.(trustedIPFile)
+		if !ok || v.Message == "" || v.Added == nil || *v.Added < 0 || *v.Added > len(request.Addresses) {
+			return invalid
+		}
+	case *nodeUpdateResult:
+		current, currentErr := strconv.ParseUint(v.CurrentBuild, 10, 64)
+		latest, latestErr := strconv.ParseUint(v.LatestBuild, 10, 64)
+		if v.Message == "" || v.Started == nil || currentErr != nil || latestErr != nil || latest == 0 ||
+			*v.Started != (resp.StatusCode == http.StatusAccepted) || *v.Started != (current < latest) {
 			return invalid
 		}
 	case *trustedIPFile:

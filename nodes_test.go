@@ -56,7 +56,7 @@ func issueNodeToken(t *testing.T, a *app) string {
 func TestNodeTokenIsReadOnlyAndRevocable(t *testing.T) {
 	dir := t.TempDir()
 	remote := nodeTestApp(dir)
-	for _, method := range []string{"POST", "DELETE"} {
+	for _, method := range []string{"POST", "PUT", "DELETE"} {
 		r := httptest.NewRequest(method, "/api/nodes/token", nil)
 		w := httptest.NewRecorder()
 		remote.api(w, r)
@@ -95,7 +95,7 @@ func TestNodeTokenIsReadOnlyAndRevocable(t *testing.T) {
 	call("GET", "/api/nodes", token, 401)
 	call("GET", "/api/node/nodes", token, 404)
 	call("GET", "/api/node/update/check", token, 404)
-	call("POST", "/api/node/firewall", token, 405)
+	call("POST", "/api/node/firewall", token, 403)
 	call("POST", "/api/node/update/install", token, 405)
 	call("POST", "/api/firewall", token, 401)
 	rotated := issueNodeToken(t, remote)
@@ -116,7 +116,7 @@ func TestNodeLinkUsesOnlyStoredCredentials(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.TLS == nil || r.Host != "remote.example.com:8443" || r.URL.RawQuery != "" || r.Method != "GET" || r.Header.Get("Cookie") != "" || r.Header.Get("X-CSRF-Token") != "" {
+		if r.TLS == nil || r.Host != "remote.example.com:8443" || r.URL.RawQuery != "" || (r.Method != "GET" && r.Method != "POST") || r.Header.Get("Cookie") != "" || r.Header.Get("X-CSRF-Token") != "" {
 			t.Error("unexpected node request or forwarded browser credentials")
 		}
 		w.Header().Set("Set-Cookie", "untrusted=1")
@@ -163,22 +163,135 @@ func TestNodeLinkUsesOnlyStoredCredentials(t *testing.T) {
 	}
 	before := calls.Load()
 	call("GET", path+"/nodes/token", "", 404)
-	call("POST", path+"/firewall", "{}", 405)
+	call("POST", path+"/firewall", "{}", 400)
+	call("POST", path+"/firewall", `{"action":"unblock","ip":"192.0.2.12"}`, 400)
+	call("POST", path+"/firewall", `{"action":"block","ip":"192.0.2.1"}`, 409)
+	call("POST", path+"/whitelist/sync", `{"addresses":["192.0.2.55"]}`, 400)
+	call("POST", path+"/update/latest", `{"build":"3"}`, 400)
+	call("POST", path+"/nodes/token", "{}", 405)
 	call("PUT", path, `{"name":"已改名"}`, 200)
 	call("PUT", path, `{"name":"另一个","url":"https://other.example"}`, 400)
 	if calls.Load() != before {
 		t.Fatal("unexpected outbound request")
 	}
+	manage := func(enabled bool) {
+		t.Helper()
+		if w := nodeAdminCall(remote, "PUT", "/token", fmt.Sprintf(`{"management":%t}`, enabled)); w.Code != 200 {
+			t.Fatalf("could not change node permission: %d", w.Code)
+		}
+	}
+	checkStatus := func(enabled bool) {
+		t.Helper()
+		expected := fmt.Sprintf(`"management":%t`, enabled)
+		status := call("GET", path+"/update/status", "", 200)
+		if !strings.Contains(nodeAdminCall(remote, "GET", "", "").Body.String(), expected) || !strings.Contains(status, expected) || !strings.Contains(status, `"managementSupported":true`) {
+			t.Fatal("management status differs between node and hub")
+		}
+	}
+	checkStatus(false)
+	hub.whitelistedIPs = map[netip.Addr]bool{netip.MustParseAddr("192.0.2.58"): true}
+	call("POST", path+"/whitelist/sync", "{}", 502)
+	if len(remote.trustedIPList()) != 1 {
+		t.Fatal("read-only token changed remote whitelist")
+	}
+	manage(true)
+	checkStatus(true)
+	call("POST", path+"/firewall", `{"action":"block","ip":"192.0.2.57"}`, 502)
+	before = calls.Load()
+	call("POST", path+"/firewall", `{"action":"block","ip":"192.0.2.58"}`, 409)
+	if calls.Load() != before {
+		t.Fatal("hub forwarded a block of a trusted address")
+	}
+	for _, tc := range []struct {
+		resource, body string
+		want           int
+	}{
+		{"firewall", `{"action":"unblock","ip":"192.0.2.35"}`, 400},
+		{"firewall", `{"action":"block","ip":"::ffff:192.0.2.1"}`, 409},
+		{"whitelist/sync", `{"addresses":["::1"]}`, 400},
+		{"update/latest", `{"build":"2"}`, 400},
+		{"update/install", `{"build":"2"}`, 405},
+		{"nodes/token", `{"management":true}`, 405},
+	} {
+		r := httptest.NewRequest("POST", "/api/node/"+tc.resource, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		remote.api(w, r)
+		if w.Code != tc.want {
+			t.Errorf("direct remote %s returned %d, want %d", tc.resource, w.Code, tc.want)
+		}
+	}
+	for i := 1; i >= 0; i-- {
+		response := call("POST", path+"/whitelist/sync", "{}", 200)
+		if !strings.Contains(response, fmt.Sprintf(`"added":%d`, i)) || strings.Join(remote.trustedIPList(), ",") != "192.0.2.57,192.0.2.58" {
+			t.Fatal("whitelist merge should retain remote entries and skip duplicates")
+		}
+	}
+	manage(false)
+	checkStatus(false)
+	call("POST", path+"/update/latest", "{}", 502)
+	manage(true)
 	token = issueNodeToken(t, remote)
 	call("GET", path+"/whitelist", "", 502)
 	call("PUT", path, fmt.Sprintf(`{"name":"分站","token":"%s"}`, token), 200)
 	call("GET", path+"/whitelist", "", 200)
+	checkStatus(false)
 	if !strings.Contains(call("GET", "", "", 200), "分站") {
 		t.Fatal("missing new label")
 	}
 	call("DELETE", path, "", 200)
 	call("GET", path+"/whitelist", "", 404)
 	call("DELETE", "/local", "", 405)
+}
+
+func TestNodeActionResults(t *testing.T) {
+	hub := nodeTestApp(t.TempDir())
+	hub.protectedClients = map[netip.Addr]time.Time{netip.MustParseAddr("192.0.2.31"): time.Now()}
+	node := savedNode{nodeInfo: nodeInfo{ID: "remote", URL: "https://node.example"}, Token: strings.Repeat("a", 64)}
+	if err := hub.writeNodes(nodeSettings{Nodes: []savedNode{node}}); err != nil {
+		t.Fatal(err)
+	}
+	const block = `{"action":"block","ip":"192.0.2.14"}`
+	const state = `{"host":"remote","active":true,"rules":[{"source":"192.0.2.14"}]}`
+	const started = `{"started":true,"currentBuild":"1","latestBuild":"2","message":"更新中"}`
+	for _, tc := range []struct {
+		method, resource, body string
+		status                 int
+		response               string
+		want                   int
+	}{
+		{"GET", "update/status", "", 200, `{"currentBuild":"12"}`, 200},
+		{"GET", "firewall", "", 200, state, 200},
+		{"POST", "firewall", block, 200, `{"state":` + state + `,"message":"已封禁"}`, 200},
+		{"POST", "firewall", block, 200, `{"state":{"host":"remote","active":true,"rules":[{"source":"192.0.2.15"}]},"message":"已封禁"}`, 502},
+		{"POST", "whitelist/sync", "{}", 200, `{"added":1,"message":"已同步"}`, 502},
+		{"POST", "update/latest", "{}", 202, started, 202},
+		{"POST", "update/latest", "{}", 200, started, 502},
+		{"POST", "update/latest", "{}", 200, `{"started":false,"currentBuild":"2","latestBuild":"2","message":"已是最新"}`, 200},
+		{"POST", "update/latest", "{}", 202, `{"started":true,"currentBuild":"2","latestBuild":"1","message":"更新中"}`, 502},
+		{"POST", "update/latest", "{}", 405, `{}`, 502},
+	} {
+		hub.nodeTransport = nodeTestTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method != tc.method || r.URL.Path != "/api/node/"+tc.resource {
+				t.Fatalf("unexpected node request %s %s", r.Method, r.URL.Path)
+			}
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.status)
+			w.WriteString(tc.response)
+			return w.Result(), nil
+		})
+		w := nodeAdminCall(hub, tc.method, "/remote/"+tc.resource, tc.body)
+		if w.Code != tc.want {
+			t.Errorf("%s %s returned %d, want %d for %s", tc.method, tc.resource, w.Code, tc.want, tc.response)
+		}
+		if tc.resource == "firewall" && tc.want == 200 && !strings.Contains(w.Body.String(), `"192.0.2.31"`) {
+			t.Error("missing protected hub client in firewall state")
+		}
+		if tc.resource == "update/status" && !strings.Contains(w.Body.String(), `"managementSupported":false`) {
+			t.Error("legacy node mistakenly marked as capable of remote management")
+		}
+	}
 }
 
 func TestNodeOriginAndDialChecks(t *testing.T) {

@@ -69,3 +69,21 @@
   #node-picker{margin-right:auto;min-width:0}
   .node-select select{max-width:calc(100vw - 175px)}
 }
+#batch-panel .node-row>.tag{margin-left:auto;flex:none;white-space:nowrap}
+#batch-panel .panel-head{border-bottom:0}
+#batch-panel .node-row{border-top:1px solid var(--line)}
+.whitelist-panel .rule-count{white-space:nowrap}
+.whitelist-item{max-width:100%;overflow-wrap:anywhere}
+.whitelist-item button{flex:none}
+@media(max-width:720px){
+  .sidebar{height:calc(59px + env(safe-area-inset-bottom));padding-inline:3px}
+  .app-shell{padding-bottom:calc(65px + env(safe-area-inset-bottom))}
+  .nav{gap:1px}
+  .nav button{font-size:clamp(9px,2.6vw,11px)}
+  .whitelist-form .ip-input{flex:1 1 auto}
+}
+.ssh-table :is(th,td):last-child:not([colspan]){position:sticky;right:0;white-space:nowrap;box-shadow:-1px 0 var(--line)}
+.ssh-table td:last-child:not([colspan]){background:#10191f}
+.ssh-table th:last-child{z-index:1}
+.ssh-table td:first-child:not([colspan]){overflow-wrap:anywhere;min-width:112px;max-width:220px}
+.section-title small:last-child{flex-shrink:0}

@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -107,73 +109,118 @@ func (a *app) changeWhitelist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	value := ip.String()
-	a.firewallMu.Lock()
-	defer a.firewallMu.Unlock()
+	a.applyWhitelist(w, r, []netip.Addr{ip}, r.Method == http.MethodDelete, false)
+}
 
-	a.mu.Lock()
-	if a.whitelistedIPs == nil {
-		a.whitelistedIPs = map[netip.Addr]bool{}
+// A sync is additive. Validate the entire batch before committing anything.
+func (a *app) syncWhitelist(w http.ResponseWriter, r *http.Request) {
+	var body trustedIPFile
+	if decodeJSON(w, r, &body) != nil || body.Addresses == nil || len(body.Addresses) > maxTrustedIPs {
+		writeError(w, http.StatusBadRequest, "白名单同步请求无效")
+		return
 	}
-	_, existed := a.whitelistedIPs[ip]
-	if r.Method == http.MethodPost {
-		if len(a.whitelistedIPs) >= maxTrustedIPs && !existed {
-			a.mu.Unlock()
-			writeError(w, http.StatusConflict, "白名单最多保存 256 个地址")
+	ips := make([]netip.Addr, 0, len(body.Addresses))
+	for _, raw := range body.Addresses {
+		ip, err := validateTrustedIP(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		a.whitelistedIPs[ip] = true
-	} else {
-		delete(a.whitelistedIPs, ip)
+		ips = append(ips, ip)
 	}
-	addresses := a.trustedIPListLocked()
+	a.applyWhitelist(w, r, ips, false, true)
+}
+
+func (a *app) applyWhitelist(w http.ResponseWriter, r *http.Request, ips []netip.Addr, remove, syncRequest bool) {
+	a.firewallMu.Lock()
+	defer a.firewallMu.Unlock()
+	a.mu.Lock()
+	next := maps.Clone(a.whitelistedIPs)
 	a.mu.Unlock()
-	if err := saveTrustedIPs(a.cfg.dataDirectory, addresses); err != nil {
-		a.mu.Lock()
-		if r.Method == http.MethodPost && !existed {
-			delete(a.whitelistedIPs, ip)
-		} else if r.Method == http.MethodDelete && existed {
-			a.whitelistedIPs[ip] = true
+	if next == nil {
+		next = make(map[netip.Addr]bool)
+	}
+	previous := len(next)
+	requested := make(map[string]bool, len(ips))
+	for _, ip := range ips {
+		if remove {
+			delete(next, ip)
+		} else {
+			next[ip] = true
+			requested[ip.String()] = true
 		}
-		a.mu.Unlock()
+	}
+	if len(next) > maxTrustedIPs {
+		writeError(w, http.StatusConflict, "合并后超过 256 个地址，白名单未修改")
+		return
+	}
+	addresses := make([]string, 0, len(next))
+	for ip := range next {
+		addresses = append(addresses, ip.String())
+	}
+	if err := saveTrustedIPs(a.cfg.dataDirectory, addresses); err != nil {
 		writeError(w, http.StatusInternalServerError, "白名单未能保存到数据目录")
 		return
 	}
-
-	message := "已从白名单移除 " + value + "，后续后台检查可能会封禁此地址。"
-	if r.Method == http.MethodPost {
-		message = "已信任 " + value + "，自动和手动封禁都会跳过此地址。"
-		state := a.firewallStatus(r)
-		for _, rule := range state.Rules {
-			if rule.Source != value {
-				continue
-			}
-			if !rule.Managed {
-				message += " 该地址仍有外部 UFW 拒绝规则，请单独核查。"
-				break
-			}
-			if err := a.runUFW("unblock", value); err != nil {
-				message += " 现有应用封禁解除失败，请检查 UFW 权限。"
-				break
-			}
-			updated := a.firewallStatus(r)
-			stillBlocked := false
-			for _, current := range updated.Rules {
-				if current.Source == value {
-					stillBlocked = true
-				}
-			}
-			if stillBlocked {
-				message += " 现有 UFW 规则仍存在，请检查防火墙状态。"
-			}
-			break
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"addresses": addresses, "message": message})
 	a.mu.Lock()
+	a.whitelistedIPs = next
 	enabled := a.autoBlock
 	a.mu.Unlock()
-	if enabled {
-		go a.runAutoBlockCheck()
+
+	added := max(0, len(next)-previous)
+	var message string
+	switch {
+	case syncRequest:
+		message = fmt.Sprintf("白名单已合并，新增 %d 个地址", added)
+	case remove:
+		message = "已从白名单移除 " + ips[0].String() + "，后续后台检查可能会封禁此地址。"
+	default:
+		message = "已信任 " + ips[0].String() + "，自动和手动封禁都会跳过此地址。"
 	}
+	if len(requested) > 0 {
+		message += a.reconcileTrustedRules(r, requested)
+	}
+	if syncRequest {
+		writeJSON(w, http.StatusOK, map[string]any{"added": added, "message": message})
+	} else {
+		writeJSON(w, http.StatusOK, map[string]any{"addresses": addresses, "message": message})
+	}
+	if enabled && remove {
+		a.scheduleAutoCheck()
+	}
+}
+
+// Only remove rules owned by this application. Preserve external denies.
+func (a *app) reconcileTrustedRules(r *http.Request, requested map[string]bool) string {
+	state := a.firewallStatus(r)
+	if !state.Active {
+		return "（UFW 不可用，未核对已有规则）"
+	}
+	changed, remaining := false, 0
+	for _, rule := range state.Rules {
+		if !requested[rule.Source] {
+			continue
+		}
+		if !rule.Managed || r.Context().Err() != nil || a.runUFW("unblock", rule.Source) != nil {
+			remaining++
+			continue
+		}
+		changed = true
+	}
+	if changed {
+		updated := a.firewallStatus(r)
+		if !updated.Active {
+			return "（未能复核 UFW 规则，请手动检查）"
+		}
+		remaining = 0
+		for _, rule := range updated.Rules {
+			if requested[rule.Source] {
+				remaining++
+			}
+		}
+	}
+	if remaining > 0 {
+		return fmt.Sprintf("（%d 个地址仍有拒绝规则，请检查 UFW）", remaining)
+	}
+	return ""
 }

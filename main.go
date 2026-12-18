@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -64,7 +66,7 @@ type app struct {
 	nodeTransport    http.RoundTripper
 	autoBlock        bool
 	autoCheck        time.Time
-	autoRunning      bool
+	autoWake         chan struct{}
 	autoCursor       string
 	autoMessage      string
 	autoError        string
@@ -88,10 +90,11 @@ func main() {
 	a := &app{cfg: cfg, sessions: map[string]webSession{}, failures: map[string]loginFailure{}, protectedClients: loadProtectedClients(cfg.dataDirectory), whitelistedIPs: loadTrustedIPs(cfg.dataDirectory)}
 	a.autoBlock = loadAutoBlock(cfg.dataDirectory)
 	if a.autoBlock {
-		a.autoMessage = "自动封禁已开启，服务启动后会立即检查，之后每 30 秒检查一次。"
+		a.autoMessage = "自动封禁已开启，服务启动后会立即检查，之后持续检查 SSH 日志。"
 	} else {
 		a.autoMessage = "自动封禁已关闭。"
 	}
+	a.autoWake = make(chan struct{}, 1)
 	go a.autoBlockLoop()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", a.api)
@@ -209,7 +212,7 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resource, ok := strings.CutPrefix(r.URL.Path, "/api/node/"); ok {
-		a.serveNodeRead(w, r, resource)
+		a.serveNodeRequest(w, r, resource)
 		return
 	}
 	if _, ok := a.requireSession(w, r, r.Method != http.MethodGet); !ok {
@@ -231,6 +234,8 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 		a.changeWhitelist(w, r)
 	case r.URL.Path == "/api/update/check" && r.Method == http.MethodGet:
 		a.checkUpdateHandler(w, r)
+	case r.URL.Path == "/api/update/latest" && r.Method == http.MethodPost:
+		a.updateLatest(w, r)
 	case r.URL.Path == "/api/update/install" && r.Method == http.MethodPost:
 		a.startUpdateHandler(w, r)
 	default:
@@ -239,8 +244,7 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Only expose local monitoring reads here. Node tokens cannot manage this
-// server or relay requests to its other nodes.
+// Only expose local monitoring reads here. Node requests never relay to other nodes.
 func (a *app) readMonitor(w http.ResponseWriter, r *http.Request, resource string) bool {
 	switch resource {
 	case "metrics":
@@ -335,7 +339,7 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	a.rememberProtectedClientLocked(clientIP)
 	a.firewallMu.Unlock()
-	go a.runAutoBlockCheck()
+	a.scheduleAutoCheck()
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: a.cfg.secureCookie, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf": csrf, "username": a.cfg.username})
 }
@@ -492,19 +496,58 @@ func (a *app) changeAutoBlock(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	a.firewallMu.Unlock()
 	if body.Enabled {
-		go a.runAutoBlockCheck()
+		a.scheduleAutoCheck()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": body.Enabled, "message": map[bool]string{
 		true: "自动封禁已开启，后台检查正在运行。", false: "自动封禁已关闭。",
 	}[body.Enabled]})
 }
 
+// Keep one pending check when many sshd lines arrive during a UFW operation.
+func (a *app) scheduleAutoCheck() {
+	select {
+	case a.autoWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *app) followSSHFailures() {
+	cmd := exec.Command("journalctl", "--system", "--follow", "--lines=0", "--no-pager",
+		"-o", "cat", "-t", "sshd", "-t", "sshd-session", "-t", "sshd-auth")
+	out, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return
+	}
+	scanner := bufio.NewScanner(out)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "Failed ") || sshInvalid.MatchString(line) || sshPAM.MatchString(line) {
+			a.scheduleAutoCheck()
+		}
+	}
+	_ = out.Close()
+	_ = cmd.Wait()
+}
+
 func (a *app) autoBlockLoop() {
+	go func() {
+		for {
+			a.followSSHFailures()
+			// The periodic check also covers hosts without a usable journal.
+			time.Sleep(30 * time.Second)
+		}
+	}()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	a.runAutoBlockCheck()
 	for {
+		select {
+		case <-ticker.C:
+		case <-a.autoWake:
+			// Coalesce messages from one authentication attempt before parsing the journal.
+			time.Sleep(750 * time.Millisecond)
+		}
 		a.runAutoBlockCheck()
-		<-ticker.C
 	}
 }
 
@@ -515,22 +558,11 @@ func (a *app) runAutoBlockCheck() {
 		a.mu.Unlock()
 		return
 	}
-	if a.autoRunning {
-		a.mu.Unlock()
-		return
-	}
 	clients := a.activeClientIPsLocked()
-	a.autoRunning = true
 	a.autoCheck = time.Now()
 	a.autoMessage = "后台正在检查 SSH 登录记录和 UFW 状态。"
 	a.autoError = ""
 	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		a.autoRunning = false
-		a.autoCheck = time.Now()
-		a.mu.Unlock()
-	}()
 	finish := func(message, failure string) {
 		a.mu.Lock()
 		a.autoMessage = message
@@ -546,6 +578,10 @@ func (a *app) runAutoBlockCheck() {
 	history := collectLoginHistory(ctx)
 	if strings.HasPrefix(history.Notice, "无法读取 SSH 系统日志") {
 		finish("无法读取 SSH 登录记录。", history.Notice)
+		return
+	}
+	if len(history.Suspects) == 0 {
+		finish("日志样本中暂无累计失败 3 次的来源。", "")
 		return
 	}
 	var clientIP netip.Addr
@@ -565,14 +601,22 @@ func (a *app) runAutoBlockCheck() {
 		finish("无法确认服务器地址，已跳过自动封禁。", "服务器当前没有可用的非回环 IP 地址。")
 		return
 	}
+	// Avoid querying UFW again for each address that already has a rule.
+	skip := make(map[string]bool, len(state.ProtectedIPs)+len(state.Rules))
+	for _, ip := range state.ProtectedIPs {
+		skip[ip] = true
+	}
+	for _, rule := range state.Rules {
+		skip[rule.Source] = true
+	}
 	var eligible []BruteForceSource
 	for _, item := range history.Suspects {
-		if item.AutoEligible {
+		if item.AutoEligible && !skip[item.Source] {
 			eligible = append(eligible, item)
 		}
 	}
 	if len(eligible) == 0 {
-		finish("日志样本中没有达到封禁条件的来源。失败和无效账号都会计入。", "")
+		finish("暂无需要新增封禁的来源。已跳过受保护和已封禁地址。", "")
 		return
 	}
 	a.mu.Lock()
@@ -597,6 +641,9 @@ func (a *app) runAutoBlockCheck() {
 		}
 		if i >= 64 || blocked >= 16 {
 			skipped += len(eligible) - i
+			if blocked > 0 {
+				a.scheduleAutoCheck()
+			}
 			break
 		}
 		a.mu.Lock()

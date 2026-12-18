@@ -618,6 +618,8 @@ func parseLogTime(value string, now time.Time) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+const sshFailureThreshold = 3
+
 func detectBruteForce(attempts []LoginAttempt, now time.Time) []BruteForceSource {
 	type record struct {
 		row LoginAttempt
@@ -652,7 +654,7 @@ func detectBruteForce(attempts []LoginAttempt, now time.Time) []BruteForceSource
 	}
 	result := []BruteForceSource{}
 	for ip, rows := range groups {
-		if len(rows) < 5 {
+		if len(rows) < sshFailureThreshold {
 			continue
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].at.Before(rows[j].at) })
@@ -668,9 +670,6 @@ func detectBruteForce(attempts []LoginAttempt, now time.Time) []BruteForceSource
 				recent++
 			}
 		}
-		if peak < 5 {
-			continue
-		}
 		userList := make([]string, 0, len(users[ip]))
 		for user := range users[ip] {
 			userList = append(userList, user)
@@ -678,7 +677,7 @@ func detectBruteForce(attempts []LoginAttempt, now time.Time) []BruteForceSource
 		slices.Sort(userList)
 		result = append(result, BruteForceSource{Source: ip, Failures: len(rows), Peak: peak, Successes: successes[ip],
 			RecentFailures: recent, RecentSuccesses: recentSuccesses[ip], Users: userList,
-			LastTime: last.row.Time, AutoEligible: peak >= 5 && successes[ip] == 0})
+			LastTime: last.row.Time, AutoEligible: len(rows) >= sshFailureThreshold})
 	}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Peak != result[j].Peak {

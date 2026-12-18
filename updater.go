@@ -95,12 +95,25 @@ func (a *app) startUpdateHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请先检查最新更新")
 		return
 	}
+	a.installCheckedUpdate(w, r, body.Build)
+}
+
+// Fleet requests always resolve the configured release on the target server.
+func (a *app) updateLatest(w http.ResponseWriter, r *http.Request) {
+	a.installCheckedUpdate(w, r, "")
+}
+
+func (a *app) installCheckedUpdate(w http.ResponseWriter, r *http.Request, expected string) {
 	state, err := a.checkForUpdate(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	if !state.Available || state.Latest != body.Build {
+	if expected == "" && !state.Available {
+		writeJSON(w, http.StatusOK, map[string]any{"started": false, "currentBuild": state.Current, "latestBuild": state.Latest, "message": "已是最新版本"})
+		return
+	}
+	if !state.Available || expected != "" && state.Latest != expected {
 		writeError(w, http.StatusConflict, "最新发布内容已变化，请重新检查更新")
 		return
 	}
@@ -111,7 +124,7 @@ func (a *app) startUpdateHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "无法启动系统更新任务，请检查安装时配置的 sudoers 权限")
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "message": "更新任务已交给 systemd 执行，服务稍后会重启。"})
+	writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "currentBuild": state.Current, "latestBuild": state.Latest, "message": "更新任务已交给 systemd 执行，服务稍后会重启。"})
 }
 
 func latestRelease(parent context.Context, currentBuild string) (updateState, githubReleaseAsset, error) {

@@ -34,27 +34,57 @@ func TestParseLoginAttemptsDeduplicatesInvalidUserPrefix(t *testing.T) {
 	}
 }
 
-func TestDetectBruteForceRequiresFiveFailuresInTenMinutesAndNoSuccessInSample(t *testing.T) {
+func TestThirdSSHFailureQualifiesPerIP(t *testing.T) {
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
-	var logs []string
-	for i := range 5 {
-		stamp := now.Add(-time.Duration(5-i) * time.Minute).Format(time.RFC3339)
-		logs = append(logs, stamp+" host sshd["+string(rune('1'+i))+"]: Failed password for root from 192.0.2.20 port 5001 ssh2")
+	lines := []string{
+		"2026-12-18T08:10:00Z host sshd[31]: Failed password for root from 192.0.2.20 port 5001 ssh2",
+		"2026-12-18T08:20:00Z host sshd[32]: Accepted publickey for admin from 192.0.2.20 port 5002 ssh2",
+		"2026-12-18T08:30:00Z host sshd[33]: Invalid user user from 192.0.2.20 port 5003",
+		"2026-12-18T08:30:01Z host sshd[33]: Failed password for invalid user user from 192.0.2.20 port 5003 ssh2",
+		"2026-12-18T08:40:00Z host sshd[34]: Failed password for admin from 192.0.2.21 port 5004 ssh2",
 	}
-	rows := parseLoginAttempts(strings.Join(logs, "\n"), now, 200)
-	group := detectBruteForce(rows, now)
-	if len(group) != 1 || group[0].Peak != 5 || !group[0].AutoEligible {
-		t.Fatalf("expected eligible source, got %#v", group)
+	check := func() []BruteForceSource {
+		return detectBruteForce(parseLoginAttempts(strings.Join(lines, "\n"), now, 200), now)
 	}
-	rows = append(rows, LoginAttempt{Time: now.Add(-time.Minute).In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05"), User: "root", Source: "192.0.2.20", Result: "accepted"})
-	group = detectBruteForce(rows, now)
-	if len(group) != 1 || group[0].AutoEligible || group[0].Successes != 1 {
-		t.Fatalf("successful source must not be auto-eligible, got %#v", group)
+	if groups := check(); len(groups) != 0 {
+		t.Fatalf("two failures, duplicate invalid log or another IP caused a block: %#v", groups)
 	}
-	rows[len(rows)-1].Time = now.Add(-20 * time.Minute).In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05")
-	group = detectBruteForce(rows, now)
-	if len(group) != 1 || group[0].AutoEligible {
-		t.Fatalf("a successful login in the sampled log should protect the source, got %#v", group)
+	lines = append(lines, "2026-12-18T08:59:59Z host sshd[35]: Failed password for admin from 192.0.2.20 port 5005 ssh2")
+	groups := check()
+	if len(groups) != 1 || groups[0].Source != "192.0.2.20" || !groups[0].AutoEligible || groups[0].Failures != 3 || groups[0].Successes != 1 || groups[0].Peak != 1 {
+		t.Fatalf("third failure must qualify even with a success and spread-out attempts: %#v", groups)
+	}
+}
+
+func TestWhitelistSyncIsAdditiveAndAtomic(t *testing.T) {
+	dir := t.TempDir()
+	a := &app{cfg: config{dataDirectory: dir}, whitelistedIPs: map[netip.Addr]bool{netip.MustParseAddr("192.0.2.45"): true}}
+	syncList := func(ips []string, status, added int) {
+		t.Helper()
+		body, err := json.Marshal(trustedIPFile{Addresses: ips})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		a.syncWhitelist(w, httptest.NewRequest("POST", "/api/node/whitelist/sync", bytes.NewReader(body)))
+		var result struct{ Added int }
+		if w.Code != status || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Added != added {
+			t.Fatalf("unexpected merge response %d: %s", w.Code, w.Body.String())
+		}
+	}
+	values := []string{"192.0.2.46", "::ffff:192.0.2.46", "2001:db8::1"}
+	syncList(values, 200, 2)
+	syncList(values, 200, 0)
+	syncList([]string{"192.0.2.12", "invalid"}, 400, 0)
+	full := make([]string, maxTrustedIPs)
+	for i := range full {
+		full[i] = fmt.Sprintf("2001:db8:1::%x", i+1)
+	}
+	syncList(full, 409, 0)
+	reloaded := &app{whitelistedIPs: loadTrustedIPs(dir)}
+	want := []string{"192.0.2.45", "192.0.2.46", "2001:db8::1"}
+	if !slices.Equal(reloaded.trustedIPList(), want) || !slices.Equal(a.trustedIPList(), want) {
+		t.Fatalf("partial merge or local addresses lost: %v", a.trustedIPList())
 	}
 }
 
