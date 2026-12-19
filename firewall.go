@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -32,15 +33,16 @@ type FirewallRule struct {
 }
 
 type FirewallState struct {
-	Host         string         `json:"host"`
-	Backend      string         `json:"backend"`
-	Active       bool           `json:"active"`
-	Notice       string         `json:"notice"`
-	ClientIP     string         `json:"clientIP"`
-	ServerIP     string         `json:"serverIP"`
-	ProtectedIPs []string       `json:"protectedIPs"`
-	Rules        []FirewallRule `json:"rules"`
-	Lines        []string       `json:"lines"`
+	Host             string         `json:"host"`
+	Backend          string         `json:"backend"`
+	Active           bool           `json:"active"`
+	MigrationPending bool           `json:"migrationPending"`
+	Notice           string         `json:"notice"`
+	ClientIP         string         `json:"clientIP"`
+	ServerIP         string         `json:"serverIP"`
+	ProtectedIPs     []string       `json:"protectedIPs"`
+	Rules            []FirewallRule `json:"rules"`
+	Lines            []string       `json:"lines"`
 }
 
 func (a *app) firewallBackendStatus(w http.ResponseWriter, r *http.Request) {
@@ -314,6 +316,7 @@ func (a *app) firewallStatusFor(clientIP netip.Addr, additionalClients []netip.A
 		return state
 	}
 	state.Lines = strings.Split(output, "\n")
+	state.MigrationPending = state.Backend == "nftables" && slices.Contains(state.Lines, "Migration: pending")
 	if len(state.Lines) == 0 || !strings.HasPrefix(strings.TrimSpace(state.Lines[0]), "Status:") {
 		state.Notice = "无法识别 " + state.Backend + " 状态。"
 		return state
@@ -585,6 +588,7 @@ func (a *app) runFirewallCommand(action, ip string) (string, error) {
 func (a *app) runFirewallCommandWithHelper(helper, action, ip string) (string, error) {
 	info, err := os.Stat(helper)
 	if err != nil || info.IsDir() {
+		log.Printf("防火墙命令失败 action=%s helper=%s ip=%s error=helper_not_installed", action, filepath.Base(helper), ip)
 		return "", errors.New(a.firewallBackend() + " 辅助程序未安装。请重新运行部署脚本。")
 	}
 	timeout := 15 * time.Second
@@ -603,6 +607,11 @@ func (a *app) runFirewallCommandWithHelper(helper, action, ip string) (string, e
 	}
 	output, err := runOutput(ctx, timeout, command, args...)
 	if err != nil {
+		detail := strings.TrimSpace(output)
+		if len(detail) > 8192 {
+			detail = detail[len(detail)-8192:]
+		}
+		log.Printf("防火墙命令失败 action=%s helper=%s ip=%s error=%v output=%q", action, filepath.Base(helper), ip, err, detail)
 		if strings.Contains(strings.ToLower(output), "sudo") || strings.Contains(strings.ToLower(output), "password") {
 			return output, errors.New("防火墙权限不足。请检查 sudoers 中的受限辅助脚本配置。")
 		}

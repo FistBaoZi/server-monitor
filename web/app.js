@@ -1,5 +1,5 @@
 (() => {
-  const state = { csrf: '', tab: 'live', metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, update: null, updateCheck: null, whitelist: [],
+  const state = { csrf: '', tab: 'live', metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, serviceLogs: null, update: null, updateCheck: null, whitelist: [],
     filter: '全部', query: '', suspectView: false, busy: false, lastUpdate: '', autoBlock: false,
     nodeId: 'local', local: null, nodes: [] }
   let page = new AbortController()
@@ -10,7 +10,7 @@
   const selectedNode = () => remote() ? state.nodes.find(n => n.id === state.nodeId) : state.local
   const resetFilters = () => Object.assign(state, { filter: '全部', query: '', suspectView: false })
   function clearData() {
-    Object.assign(state, { metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, whitelist: [],
+    Object.assign(state, { metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, serviceLogs: null, whitelist: [],
       update: null, updateCheck: null, lastUpdate: '', autoBlock: false })
     resetFilters()
   }
@@ -59,7 +59,7 @@
   const fmtPct = n => `${Number(n || 0).toFixed(1)}%`
   async function request(path, options = {}) {
     const signal = options.signal || page.signal
-    const localOnly = ['/api/session', '/api/login', '/api/logout', '/api/update/latest']
+    const localOnly = ['/api/session', '/api/login', '/api/logout', '/api/update/latest', '/api/service-logs']
     if (remote() && !path.startsWith('/api/nodes') && !localOnly.includes(path)) {
       if (options.method && options.method !== 'GET') throw new Error('此操作需要在目标节点本机执行。')
       path = `/api/nodes/${encodeURIComponent(state.nodeId)}/${path.slice('/api/'.length)}`
@@ -127,7 +127,7 @@
     app.innerHTML = `<div class="app-shell"><aside class="sidebar">
       <div class="side-brand"><div class="brand-mark">${icon('shield')}</div><div><b>烟神殿 · 服务器监控</b><small>SERVER MONITOR</small></div></div>
       <div class="nav-caption">监控面板</div><nav class="nav" aria-label="监控页面">
-        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('whitelist', 'IP 白名单', 'shield')}${navButton('firewall', '防火墙管理', 'firewall')}${navButton('update', '在线更新', 'update')}${navButton('nodes', '节点管理', 'nodes')}
+        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('whitelist', 'IP 白名单', 'shield')}${navButton('firewall', '防火墙管理', 'firewall')}${!remote() ? navButton('logs', '服务日志', 'history') : ''}${navButton('update', '在线更新', 'update')}${navButton('nodes', '节点管理', 'nodes')}
       </nav><div class="side-bottom"><div class="host-card"><div class="host-label"><i></i>${remote() ? '远程主机' : '当前监控主机'}</div><code class="host-name"></code></div><div class="side-footer"><span>Linux · UTC+8</span><button data-action="logout">退出登录</button></div></div>
     </aside><main class="main"><header class="topbar"><div class="crumb">监控 / <b>${tabTitle()}</b></div><div class="top-actions">
       <div id="node-picker"></div><button class="icon-button" data-action="refresh" aria-label="刷新" title="刷新">${icon('refresh')}</button>
@@ -136,7 +136,7 @@
     </main></div>`
     renderAppChrome()
   }
-  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', whitelist: 'IP 白名单', firewall: '防火墙管理', update: '在线更新', nodes: '节点管理' })[state.tab] }
+  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', whitelist: 'IP 白名单', firewall: '防火墙管理', logs: '服务日志', update: '在线更新', nodes: '节点管理' })[state.tab] }
   function pageHead(title, desc, extra = '') {
     return `<div class="page-head"><div><h1>${title}</h1><p>${desc}</p></div><div class="updated">${icon('clock')}北京时间 ${esc(state.lastUpdate || '—')} 更新</div></div>${extra}`
   }
@@ -187,6 +187,16 @@
       ${section.notice ? `<p class="history-notice">${esc(section.notice)}</p>` : ''}${section.lines?.length ? `${bootGuides[section.key] ? `<p class="history-notice" style="color:#82979b">${esc(bootGuides[section.key])}</p>` : ''}<pre>${esc(section.lines.join('\n'))}</pre>` : ''}</details>`).join('')
     document.querySelector('#page-content').innerHTML = pageHead('重启排查', '查看最近开关机记录、上次启动日志和可能的异常线索。') +
       `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>${autoPolicy()}</small></div></div><section class="panel"><div class="panel-head"><div><h2>系统启动记录</h2><p>${esc(data.host)} · 服务器时区 ${esc(data.timezone || '未知')} · 北京时间 UTC+8</p></div></div><div class="panel-body"><div class="boot-times"><div class="boot-time"><small>最近开机时间</small><b>${esc(data.bootTime || '未获取到')}</b></div><div class="boot-time"><small>服务器当前时间</small><b>${esc(data.serverTime || '未获取到')}</b></div></div>${sections}</div></section>`
+  }
+  function renderServiceLogs() {
+    const data = state.serviceLogs
+    if (!data) return renderError('无法读取服务日志。')
+    const lines = data.lines || []
+    document.querySelector('#page-content').innerHTML = pageHead('服务日志', '查看本机 server-monitor.service 最近 200 行日志，排查后台操作失败原因。') +
+      `<section class="panel"><div class="panel-head"><div><h2>server-monitor.service</h2><p>systemd 日志 · 最近 ${lines.length} 行 · ${esc(data.updatedAt || '刚刚')}</p></div><button class="secondary" data-action="refresh">${icon('refresh')}刷新</button></div><div class="panel-body">
+      ${data.error ? `<p class="history-notice" role="alert">${esc(data.error)}</p>` : ''}
+      <details class="history-section" open><summary>日志内容<small>${lines.length} 行</small></summary><pre class="service-log-output">${esc(lines.join('\n') || '暂无服务日志。')}</pre></details>
+      </div></section>`
   }
   const filters = ['全部', '成功', '失败', '无效账号']
   function attemptMatches(a, query) { return `${a.user} ${a.source}`.toLowerCase().includes(query) }
@@ -271,10 +281,13 @@
     const backendLabel = backend === 'ufw' ? 'UFW' : backend === 'nftables' ? 'nftables' : '未配置'
     const nftablesInstalled = !!state.firewallBackend?.nftablesInstalled
     const nftablesHelperInstalled = !!state.firewallBackend?.nftablesHelperInstalled
-    const needsMigration = !remote() && !(active && backend === 'nftables')
+    const migrationPending = !!data.migrationPending
+    const needsMigration = !remote() && (!(active && backend === 'nftables') || migrationPending)
     const canMigrate = nftablesInstalled && nftablesHelperInstalled
-    const backendStatus = active
-      ? `${backendLabel} 已启用`
+    const backendStatus = active && migrationPending
+      ? 'nftables 已启用，UFW 规则待迁移'
+      : active
+        ? `${backendLabel} 已启用`
       : backend === 'nftables' && !nftablesInstalled
         ? 'nftables 未安装'
         : backend === 'nftables' && !nftablesHelperInstalled
@@ -289,8 +302,12 @@
       ? '先补齐管理组件并安装 nftables 软件包。此步骤不会更改或停用现有 UFW 规则。'
       : !nftablesHelperInstalled
         ? 'nftables 软件包已安装，管理组件缺失。先补齐管理组件，此步骤不会更改或停用现有 UFW 规则。'
+        : migrationPending
+          ? 'nftables 表已存在，但 UFW 规则迁移尚未完成。迁移将同步规则、启用开机恢复并停用 UFW。'
         : 'nftables 已安装。迁移会复制 UFW 规则、启用 nftables，并停用 UFW。'
-    const firewallNotice = !remote() && !nftablesInstalled && !nftablesHelperInstalled
+    const firewallNotice = migrationPending
+      ? '检测到 UFW 仍待迁移。当前封禁操作使用 nftables，UFW 规则尚未同步。'
+      : !remote() && !nftablesInstalled && !nftablesHelperInstalled
       ? 'nftables 软件包和管理组件尚未安装，现有 UFW 规则保持不变。'
       : !remote() && !nftablesHelperInstalled
         ? 'nftables 管理组件缺失，请先点击下方按钮补齐。'
@@ -461,7 +478,7 @@
   }
   function selectNode(id) {
     if (id !== 'local' && !state.nodes.some(n => n.id === id)) return
-    navigate(state.tab === 'nodes' ? 'live' : state.tab, id)
+    navigate(state.tab === 'nodes' || state.tab === 'logs' && id !== 'local' ? 'live' : state.tab, id)
   }
   function renderPicker() {
     const picker = document.querySelector('#node-picker')
@@ -646,6 +663,11 @@
         state.firewallBackend = backend
         state.lastUpdate = beijingNow()
         renderFirewall()
+      } else if (state.tab === 'logs') {
+        if (remote()) throw new Error('服务日志只对当前主机开放。')
+        state.serviceLogs = await request('/api/service-logs')
+        state.lastUpdate = beijingNow()
+        renderServiceLogs()
       } else if (state.tab === 'update') {
         if (!remote()) await readNodes()
         state.update = await request('/api/update/status')

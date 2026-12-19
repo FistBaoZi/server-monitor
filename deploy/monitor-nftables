@@ -107,6 +107,7 @@ def persist_backend_env():
             "MONITOR_FIREWALL_BACKEND": "nftables",
             "MONITOR_FIREWALL_HELPER": "/usr/local/sbin/monitor-nftables",
             "MONITOR_UFW_HELPER": "/usr/local/sbin/monitor-nftables",
+            "MONITOR_NFTABLES_MIGRATED": "true",
         }
         seen = set()
         updated = []
@@ -358,10 +359,49 @@ def install():
         fail("nftables 安装后仍不可用。")
     print("nftables 已安装。当前防火墙规则未更改，请单独执行规则迁移。")
 
+
+def migration_state():
+    migrated = False
+    env_path = "/etc/server-monitor.env"
+    try:
+        with open(env_path, "r", encoding="utf-8") as source:
+            migrated = any(line.strip() == "MONITOR_NFTABLES_MIGRATED=true"
+                           for line in source)
+    except OSError:
+        pass
+    if not os.path.isfile(PERSIST) or not os.path.isfile(NFTABLES_CONF):
+        migrated = False
+    else:
+        try:
+            with open(NFTABLES_CONF, "r", encoding="utf-8") as source:
+                if 'include "/etc/nftables.d/*.nft"' not in source.read():
+                    migrated = False
+        except OSError:
+            migrated = False
+    ufw_state = "unavailable"
+    if os.path.isfile(UFW) and os.access(UFW, os.X_OK):
+        try:
+            result = subprocess.run([UFW, "status"], text=True, capture_output=True)
+            if result.returncode != 0:
+                ufw_state = "unknown"
+                migrated = False
+            elif result.stdout.strip().startswith("Status: active"):
+                ufw_state = "active"
+                migrated = False
+            else:
+                ufw_state = "inactive"
+        except OSError:
+            ufw_state = "unknown"
+            migrated = False
+    return ("complete" if migrated else "pending"), ufw_state
+
 def status():
     if not exists("table"):
         fail("nftables 防火墙尚未安装或未初始化")
     print("Status: active")
+    migration, ufw_state = migration_state()
+    print(f"Migration: {migration}")
+    print(f"UFW: {ufw_state}")
     managed_addresses = set(all_elements())
     migrated_addresses = set()
     result = run(["list", "chain", "inet", TABLE, CHAIN])

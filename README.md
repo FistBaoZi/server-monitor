@@ -70,8 +70,11 @@ location / {
 
 ```sh
 sudo systemctl status server-monitor
-sudo journalctl -u server-monitor -n 100 --no-pager
+sudo journalctl -u server-monitor.service -n 200 --no-pager
+sudo journalctl -u nftables.service -n 100 --no-pager
 ```
+
+登录面板后也可以打开「服务日志」查看本机 `server-monitor.service` 最近 200 行记录。防火墙操作失败时，服务日志会包含辅助脚本返回的错误和输出。该页面只读取当前服务器的服务日志。
 
 ## 一次登录管理多个节点
 

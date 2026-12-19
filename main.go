@@ -320,6 +320,8 @@ func (a *app) readMonitor(w http.ResponseWriter, r *http.Request, resource strin
 	case "firewall":
 		state := a.firewallStatus(r)
 		writeJSON(w, http.StatusOK, state)
+	case "service-logs":
+		writeJSON(w, http.StatusOK, collectServiceLogs(r.Context()))
 	case "whitelist":
 		writeJSON(w, http.StatusOK, trustedIPFile{Addresses: a.trustedIPList()})
 	case "update/status":
