@@ -271,7 +271,7 @@
     const backendLabel = backend === 'ufw' ? 'UFW' : backend === 'nftables' ? 'nftables' : '未配置'
     const canInstall = !remote() && (!active || backend !== 'nftables')
     const rows = rules.map(rule => `<tr><td class="mono">${esc(rule.source)}</td><td>${rule.managed ? '<span class="tag invalid">监控应用</span>' : '<span class="tag">外部规则</span>'}</td><td>${rule.shadowed ? '<span class="tag invalid">可能被放行规则覆盖</span>' : '<span class="tag success">有效</span>'}</td><td>${!remote() && rule.managed ? `<button class="inline-action" data-action="unblock" data-ip="${esc(rule.source)}">解除封禁</button>` : '只读'}</td></tr>`).join('')
-    const switchButton = canInstall ? `<button class="secondary" data-action="install-firewall" ${state.busy ? 'disabled' : ''}>安装并切换到 nftables</button>` : ''
+    const switchButton = canInstall ? '<button class="secondary" data-action="install-firewall">安装并切换到 nftables</button>' : ''
     document.querySelector('#page-content').innerHTML = pageHead('防火墙管理', remote() ? '查看远程节点的入站封禁和规则顺序。' : '管理 nftables 集合中的单 IP 封禁，支持从 UFW 迁移现有规则。') +
       `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>${esc(backendLabel)} ${active ? '已启用' : '不可用'}</b><small>${esc(data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`)}</small></div><span class="rule-count">${rules.length} 条封禁地址</span></div>
       ${canInstall ? `<section class="panel firewall-switch"><div class="panel-head"><div><h2>防火墙后端</h2><p>安装 nftables 后会迁移本应用管理的 UFW 封禁规则，停用 UFW，并启用 nftables 持久化集合。</p></div>${switchButton}</div><div class="panel-body"><p class="history-notice">切换前请确认当前 SSH 管理 IP 和主节点 IP 已在白名单中。切换期间请保留当前 SSH 会话，并准备第二个会话验证。</p></div></section>` : ''}
@@ -665,7 +665,10 @@
       toast(result.message || (action === 'block' ? `已拉黑 ${ip}` : `已解除 ${ip}`))
     } catch (err) { if (err.name === 'AbortError' || !state.csrf) return; toast(err.message, true); await refreshCurrent() }
   }
-  async function installFirewallBackend() {
+  async function installFirewallBackend(button) {
+    if (state.firewallInstalling) return
+    state.firewallInstalling = true
+    if (button) { button.disabled = true; button.textContent = '正在安装…' }
     try {
       const result = await request('/api/firewall/install', { method: 'POST', body: JSON.stringify({ backend: 'nftables' }) })
       state.firewallBackend = result
@@ -674,6 +677,9 @@
       await loadTab(true)
     } catch (err) {
       if (err.name !== 'AbortError' && state.csrf) toast(err.message, true)
+    } finally {
+      state.firewallInstalling = false
+      if (button?.isConnected) { button.disabled = false; button.textContent = '安装并切换到 nftables' }
     }
   }
   async function changeAutoBlock() {
@@ -719,7 +725,7 @@
       })
     }
     if (action === 'auto-block') void changeAutoBlock()
-    if (action === 'install-firewall') confirmAction('安装并切换到 nftables？', '系统会安装 nftables，迁移本应用管理的 UFW 封禁规则，停用 UFW 并启用持久化集合。请确认当前管理 IP 已在白名单，并保留第二个 SSH 会话用于验证。', '开始迁移', () => installFirewallBackend())
+    if (action === 'install-firewall') confirmAction('安装并切换到 nftables？', '系统会安装 nftables，迁移本应用管理的 UFW 封禁规则，停用 UFW 并启用持久化集合。请确认当前管理 IP 已在白名单，并保留第二个 SSH 会话用于验证。', '开始迁移', () => installFirewallBackend(actionNode))
     if (action === 'check-update' && !batch) void checkForUpdate()
     if (action === 'install-update' && !batch) confirmAction('安装最新构建？', '监控服务会短暂重启，更新期间页面连接可能中断。', '开始更新', () => installUpdate(actionNode.dataset.build))
     if (action === 'block') {
