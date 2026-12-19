@@ -23,6 +23,7 @@ type FirewallRule struct {
 
 type FirewallState struct {
 	Host         string         `json:"host"`
+	Backend      string         `json:"backend"`
 	Active       bool           `json:"active"`
 	Notice       string         `json:"notice"`
 	ClientIP     string         `json:"clientIP"`
@@ -32,12 +33,64 @@ type FirewallState struct {
 	Lines        []string       `json:"lines"`
 }
 
+func (a *app) firewallBackendStatus(w http.ResponseWriter, r *http.Request) {
+	state := a.firewallStatus(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backend":     state.Backend,
+		"backendName": state.Backend,
+		"installed":   state.Active,
+		"state":       state,
+	})
+}
+
+func (a *app) installFirewallBackend(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Backend string `json:"backend"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil || strings.ToLower(strings.TrimSpace(body.Backend)) != "nftables" {
+		writeError(w, http.StatusBadRequest, "只支持安装并切换到 nftables。")
+		return
+	}
+	a.firewallMu.Lock()
+	defer a.firewallMu.Unlock()
+	if a.firewallBackend() == "nftables" {
+		state := a.firewallStatus(r)
+		if state.Active {
+			writeJSON(w, http.StatusOK, map[string]any{"backend": "nftables", "backendName": "nftables", "installed": true, "state": state, "message": "nftables 已在使用中。"})
+			return
+		}
+	}
+	previousHelper := a.cfg.firewallHelper
+	a.cfg.firewallHelper = "/usr/local/sbin/monitor-nftables"
+	_, installErr := a.runFirewallCommand("install", "")
+	a.cfg.firewallHelper = previousHelper
+	if installErr != nil {
+		writeError(w, http.StatusServiceUnavailable, installErr.Error())
+		return
+	}
+	a.cfg.firewallBackend = "nftables"
+	a.cfg.firewallHelper = "/usr/local/sbin/monitor-nftables"
+	state := a.firewallStatus(r)
+	if !state.Active || state.Backend != "nftables" {
+		message := state.Notice
+		if message == "" {
+			message = "nftables 安装后未能确认运行状态。"
+		}
+		writeError(w, http.StatusServiceUnavailable, message)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backend": "nftables", "backendName": "nftables", "installed": true,
+		"state": state, "message": "nftables 已安装，UFW 规则已迁移并停用 UFW。",
+	})
+}
+
 func (a *app) firewallStatus(r *http.Request) FirewallState {
 	return a.firewallStatusFor(a.clientIP(r), nil)
 }
 
 func (a *app) firewallStatusFor(clientIP netip.Addr, additionalClients []netip.Addr) FirewallState {
-	state := FirewallState{Host: hostname(), Rules: []FirewallRule{}, Lines: []string{}, ProtectedIPs: []string{}}
+	state := FirewallState{Host: hostname(), Backend: a.firewallBackend(), Rules: []FirewallRule{}, Lines: []string{}, ProtectedIPs: []string{}}
 	if clientIP.IsValid() {
 		state.ClientIP = clientIP.String()
 		state.ProtectedIPs = append(state.ProtectedIPs, clientIP.String())
@@ -59,10 +112,10 @@ func (a *app) firewallStatusFor(clientIP netip.Addr, additionalClients []netip.A
 	if len(serverIPs) > 0 {
 		state.ServerIP = serverIPs[0]
 	}
-	output, err := a.runUFWCommand("status", "")
+	output, err := a.runFirewallCommand("status", "")
 	if err != nil {
-		if strings.Contains(strings.ToLower(output), "command not found") || execErrNotFound("ufw") {
-			state.Notice = "服务器未安装 UFW。"
+		if strings.Contains(strings.ToLower(output), "command not found") || (state.Backend == "nftables" && execErrNotFound("nft")) || (state.Backend == "ufw" && execErrNotFound("ufw")) {
+			state.Notice = state.Backend + " 未安装。"
 		} else if output == "" {
 			state.Notice = err.Error()
 		} else {
@@ -72,11 +125,11 @@ func (a *app) firewallStatusFor(clientIP netip.Addr, additionalClients []netip.A
 	}
 	state.Lines = strings.Split(output, "\n")
 	if len(state.Lines) == 0 || !strings.HasPrefix(strings.TrimSpace(state.Lines[0]), "Status:") {
-		state.Notice = "无法识别 UFW 状态。"
+		state.Notice = "无法识别 " + state.Backend + " 状态。"
 		return state
 	}
 	if strings.TrimSpace(state.Lines[0]) != "Status: active" {
-		state.Notice = "UFW 未启用，当前页面不会修改防火墙。"
+		state.Notice = state.Backend + " 未启用，当前页面不会修改防火墙。"
 		return state
 	}
 	state.Active = true
@@ -107,7 +160,7 @@ func (a *app) blockAutomatically(source string, clients []netip.Addr) (bool, err
 		if state.Notice != "" {
 			return false, errors.New(state.Notice)
 		}
-		return false, errors.New("UFW 未启用，自动封禁已跳过。")
+		return false, errors.New("防火墙未启用，自动封禁已跳过。")
 	}
 	if state.ServerIP == "" {
 		return false, errors.New("无法确定服务器地址，自动封禁已跳过。")
@@ -125,14 +178,14 @@ func (a *app) blockAutomatically(source string, clients []netip.Addr) (bool, err
 	}
 	updated := a.firewallStatusFor(clientIP, clients)
 	if !updated.Active {
-		return false, errors.New("无法在封禁后复核 UFW 状态。")
+		return false, errors.New("无法在封禁后复核防火墙状态。")
 	}
 	for _, rule := range updated.Rules {
 		if rule.Source == ip && rule.Managed && !rule.Shadowed {
 			return true, nil
 		}
 	}
-	return false, errors.New("UFW 未确认自动封禁规则，请检查规则顺序和权限。")
+	return false, errors.New("防火墙未确认自动封禁规则，请检查规则顺序和权限。")
 }
 
 func execErrNotFound(name string) bool {
@@ -247,7 +300,7 @@ func (a *app) changeFirewall(w http.ResponseWriter, r *http.Request) {
 	if !state.Active {
 		message := state.Notice
 		if message == "" {
-			message = "UFW 当前不可用，已停止操作。"
+			message = "防火墙当前不可用，已停止操作。"
 		}
 		writeError(w, http.StatusConflict, message)
 		return
@@ -288,7 +341,7 @@ func (a *app) changeFirewall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Action == "block" && !found {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "未能核对新增封禁。请刷新 UFW 状态并检查规则顺序。", "state": updated})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "未能核对新增封禁。请刷新防火墙状态并检查规则顺序。", "state": updated})
 		return
 	}
 	if body.Action == "unblock" && found {
@@ -311,31 +364,56 @@ func validateBlockIP(value string) (string, error) {
 }
 
 func (a *app) runUFW(action, ip string) error {
-	_, err := a.runUFWCommand(action, ip)
+	_, err := a.runFirewallCommand(action, ip)
 	return err
 }
 
-func (a *app) runUFWCommand(action, ip string) (string, error) {
-	info, err := os.Stat(a.cfg.ufwHelper)
-	if err != nil || info.IsDir() {
-		return "", errors.New("UFW 辅助脚本未安装。请按部署说明安装 monitor-ufw 并配置 sudo 权限。")
+func (a *app) firewallBackend() string {
+	if a.cfg.firewallBackend != "" {
+		return a.cfg.firewallBackend
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	return env("MONITOR_FIREWALL_BACKEND", "nftables")
+}
+
+func (a *app) firewallHelperPath() string {
+	if a.cfg.firewallHelper != "" {
+		return a.cfg.firewallHelper
+	}
+	if a.firewallBackend() == "nftables" {
+		return "/usr/local/sbin/monitor-nftables"
+	}
+	if a.cfg.ufwHelper != "" {
+		return a.cfg.ufwHelper
+	}
+	return "/usr/local/sbin/monitor-ufw"
+}
+
+func (a *app) runFirewallCommand(action, ip string) (string, error) {
+	helper := a.firewallHelperPath()
+	info, err := os.Stat(helper)
+	if err != nil || info.IsDir() {
+		return "", errors.New(a.firewallBackend() + " 辅助程序未安装。请重新运行部署脚本。")
+	}
+	timeout := 15 * time.Second
+	if action == "install" {
+		timeout = 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	args := []string{action}
 	if ip != "" {
 		args = append(args, ip)
 	}
-	command := a.cfg.ufwHelper
+	command := helper
 	if os.Geteuid() != 0 {
-		command, args = "sudo", append([]string{"-n", a.cfg.ufwHelper}, args...)
+		command, args = "sudo", append([]string{"-n", helper}, args...)
 	}
-	output, err := runOutput(ctx, 15*time.Second, command, args...)
+	output, err := runOutput(ctx, timeout, command, args...)
 	if err != nil {
 		if strings.Contains(strings.ToLower(output), "sudo") || strings.Contains(strings.ToLower(output), "password") {
-			return output, errors.New("UFW 权限不足。请检查 sudoers 中的受限辅助脚本配置。")
+			return output, errors.New("防火墙权限不足。请检查 sudoers 中的受限辅助脚本配置。")
 		}
-		return output, errors.New("UFW 操作失败，请刷新状态并检查服务器日志。")
+		return output, errors.New("防火墙操作失败，请刷新状态并检查服务器日志。")
 	}
 	return output, nil
 }

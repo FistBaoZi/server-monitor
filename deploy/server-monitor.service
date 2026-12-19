@@ -21,7 +21,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 ProtectProc=invisible
-ReadWritePaths=/var/lib/server-monitor /etc/ufw
+ReadWritePaths=/var/lib/server-monitor /etc/server-monitor.env /etc/ufw /etc/nftables.conf /etc/nftables.d
 
 [Install]
 WantedBy=multi-user.target

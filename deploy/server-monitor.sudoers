@@ -1,2 +1,4 @@
 server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/monitor-ufw status, /usr/local/sbin/monitor-ufw block *, /usr/local/sbin/monitor-ufw unblock *
+server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/monitor-nftables status, /usr/local/sbin/monitor-nftables migrate, /usr/local/sbin/monitor-nftables block *, /usr/local/sbin/monitor-nftables unblock *
+server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/monitor-nftables install
 server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/server-monitor-update --update-helper start

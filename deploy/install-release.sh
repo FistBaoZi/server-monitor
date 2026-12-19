@@ -2,12 +2,15 @@
 set -euo pipefail
 
 mode=${1:-deploy}
+requested_backend=${2:-${FIREWALL_BACKEND:-nftables}}
 service=server-monitor.service
 release=https://github.com/FistBaoZi/server-monitor/releases/download/latest
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 [[ $mode == deploy || $mode == update ]] || fail '用法：install-release.sh deploy|update'
+[[ $requested_backend == nftables ]] || fail '本程序只使用 nftables 防火墙后端'
+export FIREWALL_BACKEND=nftables
 (( EUID == 0 )) || fail '请使用 sudo 或 root 运行。'
 [[ -r /etc/os-release ]] || fail '需要 Ubuntu 或 Debian。'
 # shellcheck source=/dev/null
@@ -38,7 +41,7 @@ command -v curl >/dev/null || packages+=(curl)
 command -v python3 >/dev/null || packages+=(python3)
 command -v visudo >/dev/null || packages+=(sudo)
 command -v openssl >/dev/null || packages+=(openssl)
-[[ -x /usr/sbin/ufw ]] || packages+=(ufw)
+command -v nft >/dev/null || packages+=(nftables)
 if (( ${#packages[@]} )); then
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "${packages[@]}"
@@ -70,7 +73,7 @@ import tarfile
 
 arch, asset = sys.argv[1:]
 binary = "server-monitor/dist/server-monitor-linux-" + arch
-required = {binary, "server-monitor/deploy/install.sh", "server-monitor/deploy/monitor-ufw",
+required = {binary, "server-monitor/deploy/install.sh", "server-monitor/deploy/monitor-ufw", "server-monitor/deploy/monitor-nftables",
             "server-monitor/deploy/server-monitor.sudoers", "server-monitor/deploy/server-monitor.service"}
 with tarfile.open(asset, "r|gz") as archive:
     total = 0
@@ -100,6 +103,9 @@ targets=(
   /usr/local/bin/server-monitor
   /usr/local/sbin/server-monitor-update
   /usr/local/sbin/monitor-ufw
+  /usr/local/sbin/monitor-nftables
+  /etc/nftables.conf
+  /etc/nftables.d/server-monitor.nft
   /etc/sudoers.d/server-monitor
   /etc/systemd/system/server-monitor.service
 )

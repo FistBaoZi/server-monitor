@@ -1,5 +1,5 @@
 (() => {
-  const state = { csrf: '', tab: 'live', metrics: null, boot: null, login: null, firewall: null, update: null, updateCheck: null, whitelist: [],
+  const state = { csrf: '', tab: 'live', metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, update: null, updateCheck: null, whitelist: [],
     filter: '全部', query: '', suspectView: false, busy: false, lastUpdate: '', autoBlock: false,
     nodeId: 'local', local: null, nodes: [] }
   let page = new AbortController()
@@ -10,7 +10,7 @@
   const selectedNode = () => remote() ? state.nodes.find(n => n.id === state.nodeId) : state.local
   const resetFilters = () => Object.assign(state, { filter: '全部', query: '', suspectView: false })
   function clearData() {
-    Object.assign(state, { metrics: null, boot: null, login: null, firewall: null, whitelist: [],
+    Object.assign(state, { metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, whitelist: [],
       update: null, updateCheck: null, lastUpdate: '', autoBlock: false })
     resetFilters()
   }
@@ -127,7 +127,7 @@
     app.innerHTML = `<div class="app-shell"><aside class="sidebar">
       <div class="side-brand"><div class="brand-mark">${icon('shield')}</div><div><b>烟神殿 · 服务器监控</b><small>SERVER MONITOR</small></div></div>
       <div class="nav-caption">监控面板</div><nav class="nav" aria-label="监控页面">
-        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('whitelist', 'IP 白名单', 'shield')}${navButton('firewall', 'UFW 管理', 'firewall')}${navButton('update', '在线更新', 'update')}${navButton('nodes', '节点管理', 'nodes')}
+        ${navButton('live', '实时状态', 'gauge')}${navButton('boot', '重启排查', 'history')}${navButton('login', 'SSH 登录', 'login')}${navButton('whitelist', 'IP 白名单', 'shield')}${navButton('firewall', '防火墙管理', 'firewall')}${navButton('update', '在线更新', 'update')}${navButton('nodes', '节点管理', 'nodes')}
       </nav><div class="side-bottom"><div class="host-card"><div class="host-label"><i></i>${remote() ? '远程主机' : '当前监控主机'}</div><code class="host-name"></code></div><div class="side-footer"><span>Linux · UTC+8</span><button data-action="logout">退出登录</button></div></div>
     </aside><main class="main"><header class="topbar"><div class="crumb">监控 / <b>${tabTitle()}</b></div><div class="top-actions">
       <div id="node-picker"></div><button class="icon-button" data-action="refresh" aria-label="刷新" title="刷新">${icon('refresh')}</button>
@@ -136,7 +136,7 @@
     </main></div>`
     renderAppChrome()
   }
-  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', whitelist: 'IP 白名单', firewall: 'UFW 管理', update: '在线更新', nodes: '节点管理' })[state.tab] }
+  function tabTitle() { return ({ live: '实时状态', boot: '重启排查', login: 'SSH 登录', whitelist: 'IP 白名单', firewall: '防火墙管理', update: '在线更新', nodes: '节点管理' })[state.tab] }
   function pageHead(title, desc, extra = '') {
     return `<div class="page-head"><div><h1>${title}</h1><p>${desc}</p></div><div class="updated">${icon('clock')}北京时间 ${esc(state.lastUpdate || '—')} 更新</div></div>${extra}`
   }
@@ -199,14 +199,15 @@
     const trustedIPs = new Set(state.whitelist || [])
     const blocked = new Map((state.firewall?.rules || []).map(rule => [rule.source, rule]))
     const protectedIPs = new Set(state.firewall?.protectedIPs || [])
+    const firewallName = state.firewall?.backendName || state.firewall?.backend || 'nftables'
     function ipAction(ip) {
       if (!ip || ip === '—') return '—'
       if (blocked.has(ip)) {
-        const note = blocked.get(ip).shadowed ? '已有拒绝规则，可能被前面的放行规则覆盖' : 'UFW 已有此 IP 的拒绝规则'
+        const note = blocked.get(ip).shadowed ? '已有拒绝规则，可能被前面的放行规则覆盖' : `${firewallName} 已有此 IP 的拒绝规则`
         return `<span class="tag failed" title="${note}">已封禁</span>`
       }
       if (trustedIPs.has(ip)) return '<span class="tag success">已信任</span>'
-      if (!state.firewall?.active) return '<span class="tag">UFW 不可用</span>'
+      if (!state.firewall?.active) return `<span class="tag">${esc(firewallName)} 不可用</span>`
       if (protectedIPs.has(ip)) return '<span class="tag">受保护</span>'
       if (remote() && !state.update?.management) return `<button class="inline-action" disabled title="${esc(managementHint())}">拉黑</button>`
       return `<button class="inline-action" data-action="block" data-ip="${esc(ip)}">拉黑</button>`
@@ -214,7 +215,7 @@
     const suspects = (data.suspects || []).filter(a => a.source.toLowerCase().includes(search) || a.users?.some(u => u.toLowerCase().includes(search)))
     const displayRows = state.suspectView ? suspects.map(row => {
       const trusted = trustedIPs.has(row.source)
-      const condition = blocked.has(row.source) ? 'UFW 已有拒绝规则' : trusted ? '白名单' : protectedIPs.has(row.source) ? '受保护' : row.autoEligible ? '已达到封禁条件' : '未达到封禁条件'
+      const condition = blocked.has(row.source) ? `${firewallName} 已有拒绝规则` : trusted ? '白名单' : protectedIPs.has(row.source) ? '受保护' : row.autoEligible ? '已达到封禁条件' : '未达到封禁条件'
       return `<tr><td class="mono">${esc(row.source)}${trusted ? '<small class="trusted-label">白名单信任</small>' : ''}</td><td><b>${row.failures}</b> / ${row.peak} 次<small class="suspect-activity">近 10 分钟失败 ${row.recentFailures || 0} · 成功 ${row.recentSuccesses || 0} · ${condition}</small></td><td>${esc((row.users || []).join('、') || '—')}</td><td class="mono">${esc(row.lastTime)}</td><td>${ipAction(row.source)}</td></tr>`
     }).join('') : matches.filter(a => state.filter === '全部' || (state.filter === '成功' && a.result === 'accepted') || (state.filter === '失败' && a.result === 'failed') || (state.filter === '无效账号' && a.result === 'invalid')).map(row => {
       const tag = row.result === 'accepted' ? '<span class="tag success">成功</span>' : row.result === 'invalid' ? '<span class="tag invalid">无效账号</span>' : '<span class="tag failed">失败</span>'
@@ -243,7 +244,7 @@
     const whitelistForm = remote() ? '' : `<form id="whitelist-form" class="whitelist-form"><input class="ip-input" name="ip" aria-label="可信 IP" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" required><button class="primary" type="submit">加入白名单</button></form>`
     const addresses = [...trustedIPs].map(ip => `<span class="whitelist-item"><code>${esc(ip)}</code>${remote() ? '' : `<button type="button" data-action="remove-whitelist" data-ip="${esc(ip)}" aria-label="移除 ${esc(ip)}">移除</button>`}</span>`).join('')
     document.querySelector('#page-content').innerHTML = pageHead('IP 白名单', remote() ? '查看该节点的白名单。切回本机可向其他节点同步地址。' : '请先添加常用的管理 IP，避免 SSH 登录失败后被封禁。') +
-      `<section class="panel whitelist-panel"><div class="panel-head"><div><h2>可信 IP 白名单</h2><p>自动和手动封禁都会跳过这些地址。添加时会尝试解除本应用的封禁，保留外部 UFW 规则。</p></div><span class="rule-count">${trustedIPs.size} / 256</span></div><div class="panel-body">${whitelistForm}<div class="whitelist-list">${addresses || '<small class="whitelist-empty">尚未添加可信地址。</small>'}</div></div></section>` +
+      `<section class="panel whitelist-panel"><div class="panel-head"><div><h2>可信 IP 白名单</h2><p>自动和手动封禁都会跳过这些地址。添加时会尝试解除本应用的封禁，保留外部防火墙规则。</p></div><span class="rule-count">${trustedIPs.size} / 256</span></div><div class="panel-body">${whitelistForm}<div class="whitelist-list">${addresses || '<small class="whitelist-empty">尚未添加可信地址。</small>'}</div></div></section>` +
       batchPanel('whitelist')
     if (batch) document.querySelectorAll('#whitelist-form button, [data-action="remove-whitelist"]').forEach(b => { b.disabled = true })
     document.querySelector('#whitelist-form')?.addEventListener('submit', async event => {
@@ -263,17 +264,22 @@
   }
   function renderFirewall() {
     const data = state.firewall
-    if (!data) return renderError('无法读取 UFW 状态。')
+    if (!data) return renderError('无法读取防火墙状态。')
     const active = !!data.active
     const rules = data.rules || []
+    const backend = data.backendName || data.backend || state.firewallBackend?.backendName || state.firewallBackend?.backend || 'unknown'
+    const backendLabel = backend === 'ufw' ? 'UFW' : backend === 'nftables' ? 'nftables' : '未配置'
+    const canInstall = !remote() && (!active || backend !== 'nftables')
     const rows = rules.map(rule => `<tr><td class="mono">${esc(rule.source)}</td><td>${rule.managed ? '<span class="tag invalid">监控应用</span>' : '<span class="tag">外部规则</span>'}</td><td>${rule.shadowed ? '<span class="tag invalid">可能被放行规则覆盖</span>' : '<span class="tag success">有效</span>'}</td><td>${!remote() && rule.managed ? `<button class="inline-action" data-action="unblock" data-ip="${esc(rule.source)}">解除封禁</button>` : '只读'}</td></tr>`).join('')
-    document.querySelector('#page-content').innerHTML = pageHead('UFW 管理', remote() ? '查看远程节点的入站封禁和规则顺序。' : '查看服务器防火墙规则，或管理本工具添加的单 IP 封禁。') +
-      `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>UFW ${active ? '已启用' : '不可用'}</b><small>${esc(data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`)}</small></div><span class="rule-count">${rules.length} 条 IP 规则</span></div>
+    const switchButton = canInstall ? `<button class="secondary" data-action="install-firewall" ${state.busy ? 'disabled' : ''}>安装并切换到 nftables</button>` : ''
+    document.querySelector('#page-content').innerHTML = pageHead('防火墙管理', remote() ? '查看远程节点的入站封禁和规则顺序。' : '管理 nftables 集合中的单 IP 封禁，支持从 UFW 迁移现有规则。') +
+      `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>${esc(backendLabel)} ${active ? '已启用' : '不可用'}</b><small>${esc(data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`)}</small></div><span class="rule-count">${rules.length} 条封禁地址</span></div>
+      ${canInstall ? `<section class="panel firewall-switch"><div class="panel-head"><div><h2>防火墙后端</h2><p>安装 nftables 后会迁移本应用管理的 UFW 封禁规则，停用 UFW，并启用 nftables 持久化集合。</p></div>${switchButton}</div><div class="panel-body"><p class="history-notice">切换前请确认当前 SSH 管理 IP 和主节点 IP 已在白名单中。切换期间请保留当前 SSH 会话，并准备第二个会话验证。</p></div></section>` : ''}
       <section class="panel"><div class="panel-head"><div><h2>单 IP 入站封禁</h2><p>封禁会拒绝目标 IP 访问所有端口和协议，操作前请核对地址。</p></div><button class="secondary" data-action="refresh">${icon('refresh')}刷新</button></div><div class="panel-body">
       ${managementHint() ? `<p class="history-notice">${managementHint()}</p>` : `<form class="manual-ban" id="ban-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" ${active ? '' : 'disabled'}><button class="danger-button" type="submit" ${active ? '' : 'disabled'}>添加封禁</button></form>`}
-      ${active ? '' : `<p class="history-notice">${esc(data.notice || 'UFW 未处于启用状态，写入操作已停用。')}</p>`}
+      ${active ? '' : `<p class="history-notice">${esc(data.notice || `${backendLabel} 未处于启用状态，写入操作已停用。`)}</p>`}
       <div class="table-wrap"><table class="data-table"><thead><tr><th>来源 IP</th><th>规则来源</th><th>规则状态</th><th>操作</th></tr></thead><tbody>${rows || '<tr><td class="table-empty" colspan="4">未发现单 IP 全端口封禁规则。</td></tr>'}</tbody></table></div>
-      <details class="history-section" style="margin-top:15px"><summary>UFW 规则原文<small>${data.lines?.length || 0} 行</small></summary><pre>${esc((data.lines || []).join('\n') || '暂无规则输出')}</pre></details>
+      <details class="history-section" style="margin-top:15px"><summary>${esc(backendLabel)} 规则原文<small>${data.lines?.length || 0} 行</small></summary><pre>${esc((data.lines || []).join('\n') || '暂无规则输出')}</pre></details>
       </div></section>`
     document.querySelector('#ban-form')?.addEventListener('submit', event => {
       event.preventDefault()
@@ -608,10 +614,11 @@
         state.lastUpdate = beijingNow()
         renderWhitelist()
       } else if (state.tab === 'firewall') {
-        const [firewall, access] = await Promise.all([request('/api/firewall'), nodeAccess()])
+        const [firewall, access, backend] = await Promise.all([request('/api/firewall'), nodeAccess(), remote() ? null : request('/api/firewall/backend').catch(() => null)])
         if (signal.aborted) return
         if (remote()) state.update = access
         state.firewall = firewall
+        state.firewallBackend = backend
         state.lastUpdate = beijingNow()
         renderFirewall()
       } else if (state.tab === 'update') {
@@ -658,6 +665,17 @@
       toast(result.message || (action === 'block' ? `已拉黑 ${ip}` : `已解除 ${ip}`))
     } catch (err) { if (err.name === 'AbortError' || !state.csrf) return; toast(err.message, true); await refreshCurrent() }
   }
+  async function installFirewallBackend() {
+    try {
+      const result = await request('/api/firewall/install', { method: 'POST', body: JSON.stringify({ backend: 'nftables' }) })
+      state.firewallBackend = result
+      state.firewall = result.state || result
+      toast(result.message || 'nftables 已安装并启用')
+      await loadTab(true)
+    } catch (err) {
+      if (err.name !== 'AbortError' && state.csrf) toast(err.message, true)
+    }
+  }
   async function changeAutoBlock() {
     try {
       const result = await request('/api/auto-block', { method: 'POST', body: JSON.stringify({ enabled: !state.autoBlock }) })
@@ -701,6 +719,7 @@
       })
     }
     if (action === 'auto-block') void changeAutoBlock()
+    if (action === 'install-firewall') confirmAction('安装并切换到 nftables？', '系统会安装 nftables，迁移本应用管理的 UFW 封禁规则，停用 UFW 并启用持久化集合。请确认当前管理 IP 已在白名单，并保留第二个 SSH 会话用于验证。', '开始迁移', () => installFirewallBackend())
     if (action === 'check-update' && !batch) void checkForUpdate()
     if (action === 'install-update' && !batch) confirmAction('安装最新构建？', '监控服务会短暂重启，更新期间页面连接可能中断。', '开始更新', () => installUpdate(actionNode.dataset.build))
     if (action === 'block') {
@@ -710,7 +729,7 @@
     }
     if (action === 'unblock') {
       const ip = actionNode.dataset.ip
-      confirmAction('解除此 IP 封禁？', `将移除本监控应用为 ${ip} 添加的 UFW 规则。`, '解除封禁', () => changeFirewall('unblock', ip))
+      confirmAction('解除此 IP 封禁？', `将移除本监控应用为 ${ip} 添加的防火墙封禁。`, '解除封禁', () => changeFirewall('unblock', ip))
     }
   })
   async function logout() {

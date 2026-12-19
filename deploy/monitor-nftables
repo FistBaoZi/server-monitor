@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Small, restricted nftables backend for server-monitor.
+
+The helper prints the same rule lines as the legacy UFW helper so the Go
+collector can keep one safe parser. Only the server-monitor table is touched.
+"""
+
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+NFT = "/usr/sbin/nft"
+UFW = "/usr/sbin/ufw"
+TABLE = "server_monitor"
+V4 = "blocked_v4"
+V6 = "blocked_v6"
+CHAIN = "input"
+MARKER = "monitor-web-block"
+MIGRATION_MARKER = "monitor-web-migration"
+PERSIST = "/etc/nftables.d/server-monitor.nft"
+NFTABLES_CONF = "/etc/nftables.conf"
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def run(args, *, stdin=None, check=False):
+    try:
+        result = subprocess.run([NFT, *args], input=stdin, text=True,
+                                capture_output=True, check=False)
+    except OSError as exc:
+        fail("nftables 不可用：" + str(exc))
+    if check and result.returncode != 0:
+        fail(result.stderr.strip() or "nftables 操作失败")
+    return result
+
+
+def exists(kind, name=None):
+    args = ["list", kind, "inet", TABLE]
+    if name:
+        args.append(name)
+    return run(args).returncode == 0
+
+
+def ensure_backend():
+    commands = []
+    if not exists("table"):
+        commands.append(f"add table inet {TABLE}")
+    if not exists("set", V4):
+        commands.append(f"add set inet {TABLE} {V4} {{ type ipv4_addr; }}")
+    if not exists("set", V6):
+        commands.append(f"add set inet {TABLE} {V6} {{ type ipv6_addr; }}")
+    if not exists("chain", CHAIN):
+        commands.append(
+            f"add chain inet {TABLE} {CHAIN} "
+            "{ type filter hook input priority -10; policy accept; }")
+    # A single rule per address family keeps packet filtering independent of
+    # the number of blocked IPs.
+    rules = run(["-a", "list", "chain", "inet", TABLE, CHAIN]).stdout
+    if f"ip saddr @{V4} drop" not in rules:
+        commands.append(
+            f'add rule inet {TABLE} {CHAIN} ip saddr @{V4} '
+            f'drop comment "{MARKER}"')
+    if f"ip6 saddr @{V6} drop" not in rules:
+        commands.append(
+            f'add rule inet {TABLE} {CHAIN} ip6 saddr @{V6} '
+            f'drop comment "{MARKER}"')
+    if commands:
+        run(["-f", "-"], stdin="\n".join(commands) + "\n", check=True)
+    persist()
+
+
+def persist():
+    """Save only our table for nftables.service to restore on boot."""
+    result = run(["list", "table", "inet", TABLE])
+    if result.returncode != 0 or not result.stdout.strip():
+        return
+    directory = os.path.dirname(PERSIST)
+    try:
+        os.makedirs(directory, mode=0o755, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix="server-monitor.", suffix=".nft", dir=directory, text=True)
+        with os.fdopen(fd, "w") as output:
+            output.write(result.stdout)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, PERSIST)
+    except OSError as exc:
+        fail("无法保存 nftables 规则：" + str(exc))
+    finally:
+        if "temporary" in locals() and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def persist_backend_env():
+    """Make a UI initiated switch survive the next service restart."""
+    path = "/etc/server-monitor.env"
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as source:
+            lines = source.readlines()
+        values = {
+            "MONITOR_FIREWALL_BACKEND": "nftables",
+            "MONITOR_FIREWALL_HELPER": "/usr/local/sbin/monitor-nftables",
+            "MONITOR_UFW_HELPER": "/usr/local/sbin/monitor-nftables",
+        }
+        seen = set()
+        updated = []
+        for line in lines:
+            key = line.split("=", 1)[0]
+            if key in values:
+                if key not in seen:
+                    updated.append(key + "=" + values[key] + "\n")
+                    seen.add(key)
+                continue
+            updated.append(line)
+        for key, value in values.items():
+            if key not in seen:
+                updated.append(key + "=" + value + "\n")
+        directory = os.path.dirname(path) or "."
+        fd, temporary = tempfile.mkstemp(prefix="server-monitor-env.", dir=directory, text=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.writelines(updated)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except OSError as exc:
+        fail("无法保存防火墙后端配置：" + str(exc))
+    finally:
+        if "temporary" in locals() and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def set_elements(name):
+    result = run(["-j", "list", "set", "inet", TABLE, name])
+    if result.returncode != 0:
+        return []
+    try:
+        document = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        fail("nftables 集合输出无效")
+    addresses = []
+    for item in document.get("nftables", []):
+        definition = item.get("set")
+        if not definition:
+            continue
+        for element in definition.get("elem", []):
+            value = element.get("elem") if isinstance(element, dict) else element
+            try:
+                address = ipaddress.ip_address(str(value))
+            except ValueError:
+                continue
+            if (name == V4 and address.version == 4) or (name == V6 and address.version == 6):
+                addresses.append(str(address))
+    return addresses
+
+
+def all_elements():
+    return sorted(set(set_elements(V4) + set_elements(V6)),
+                  key=lambda value: (ipaddress.ip_address(value).version,
+                                     int(ipaddress.ip_address(value))))
+
+
+def validate(raw):
+    try:
+        address = ipaddress.ip_address(raw.strip())
+    except ValueError:
+        fail("请输入单个 IPv4 或 IPv6 地址。")
+    if address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified:
+        fail("不能拉黑回环、链路本地、组播或无效地址。")
+    return address
+
+
+def parse_address(raw):
+    try:
+        address = ipaddress.ip_address(raw.strip())
+    except ValueError:
+        return None
+    if address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified:
+        return None
+    return address
+
+
+def package_command(args):
+    """Run apt outside the monitor service mount namespace when possible."""
+    systemd_run = "/usr/bin/systemd-run"
+    if os.path.exists(systemd_run) and os.path.isdir("/run/systemd/system"):
+        command = [systemd_run, "--quiet", "--wait", "--collect", "--pipe", *args]
+        result = subprocess.run(command, text=True, capture_output=True,
+                                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        return result
+    return subprocess.run(args, text=True, capture_output=True,
+                          env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+
+
+def change(mode, raw):
+    address = validate(raw)
+    ensure_backend()
+    name = V4 if address.version == 4 else V6
+    value = str(address)
+    operation = "add" if mode == "block" else "delete"
+    run(["-f", "-"], stdin=f"{operation} element inet {TABLE} {name} {{ {value} }}\n",
+        check=True)
+    persist()
+
+
+def migrate():
+    """Copy UFW IP rules before UFW is disabled by the installer.
+
+    Single-address deny rules go into the set. Common ALLOW rules are
+    recreated in the nftables chain. The operation is additive and idempotent.
+    """
+    ensure_backend()
+    if not os.path.exists(UFW):
+        return
+    try:
+        result = subprocess.run([UFW, "status", "verbose"], text=True, capture_output=True)
+    except OSError:
+        return
+    if result.returncode != 0:
+        return
+    values = set()
+    denies = []
+    allows = []
+    default_deny = False
+    for raw in result.stdout.splitlines():
+        if raw.strip().startswith("Default:") and "deny (incoming)" in raw:
+            default_deny = True
+        comment = raw.split("#", 1)[1].strip() if "#" in raw else ""
+        body = raw.split("#", 1)[0].replace("(v6)", " ")
+        fields = body.split()
+        if len(fields) < 3:
+            continue
+        if fields[1] in ("DENY", "REJECT"):
+            target = fields[0]
+            source_index = 3 if len(fields) > 3 and fields[2] == "IN" else 2
+            source = fields[source_index] if len(fields) > source_index else "Anywhere"
+            if source == "Anywhere":
+                source = None
+            else:
+                address = parse_address(source)
+                if address is not None:
+                    source = str(address)
+                    if target == "Anywhere" and MARKER in comment:
+                        values.add(address)
+                        continue
+                else:
+                    try:
+                        source = str(ipaddress.ip_network(source, strict=False))
+                    except ValueError:
+                        continue
+            denies.append((target, source))
+            continue
+        if fields[1] != "ALLOW":
+            continue
+        target = fields[0]
+        source_index = 3 if len(fields) > 3 and fields[2] == "IN" else 2
+        source = fields[source_index] if len(fields) > source_index else "Anywhere"
+        if source == "Anywhere":
+            source = None
+        else:
+            try:
+                source = str(ipaddress.ip_network(source, strict=False))
+            except ValueError:
+                continue
+        allows.append((target, source))
+    for address in sorted(values, key=lambda item: (item.version, int(item))):
+        name = V4 if address.version == 4 else V6
+        if str(address) in set_elements(name):
+            continue
+        run(["-f", "-"], stdin=f"add element inet {TABLE} {name} {{ {address} }}\n",
+            check=True)
+    rules = run(["-a", "list", "chain", "inet", TABLE, CHAIN]).stdout
+    commands = []
+    if "ct state established,related accept" not in rules:
+        commands.append(f'add rule inet {TABLE} {CHAIN} ct state established,related accept comment "monitor-web-migration"')
+    if 'iifname "lo" accept' not in rules:
+        commands.append(f'add rule inet {TABLE} {CHAIN} iifname "lo" accept comment "monitor-web-migration"')
+    for target, source, action in [(target, source, "drop") for target, source in denies] + [(target, source, "accept") for target, source in allows]:
+        protocol = None
+        port = None
+        if "/" in target:
+            port, protocol = target.split("/", 1)
+        elif target.isdigit():
+            port = target
+        elif target != "Anywhere":
+            continue
+        if port is not None and not port.isdigit():
+            continue
+        families = (None,) if source is None else ("ip", "ip6")
+        for family in families:
+            if source is None:
+                source_rule = ""
+            elif (family == "ip" and ":" in source) or (family == "ip6" and ":" not in source):
+                continue
+            else:
+                source_rule = f" {family} saddr {source}"
+            port_rule = f" {protocol} dport {port}" if protocol and port else ""
+            command = f'add rule inet {TABLE} {CHAIN}{source_rule}{port_rule} {action} comment "monitor-web-migration"'
+            if command not in rules:
+                commands.append(command)
+    if default_deny and 'comment "monitor-web-default-deny"' not in rules:
+        commands.append(f'add rule inet {TABLE} {CHAIN} counter drop comment "monitor-web-default-deny"')
+    if commands:
+        run(["-f", "-"], stdin="\n".join(commands) + "\n", check=True)
+    persist()
+
+
+def install():
+    """Initialize nftables, migrate UFW, then disable UFW safely."""
+    if not os.path.isfile(NFT) or not os.access(NFT, os.X_OK):
+        apt = "/usr/bin/apt-get"
+        if not os.path.exists(apt):
+            fail("未安装 nftables，且系统没有 apt-get。")
+        result = package_command([apt, "update"])
+        if result.returncode != 0:
+            fail(result.stderr.strip() or "更新软件源失败，无法安装 nftables。")
+        result = package_command([apt, "install", "-y", "--no-remove", "nftables"])
+        if result.returncode != 0:
+            fail(result.stderr.strip() or "安装 nftables 失败。")
+    if not os.path.isfile(NFT) or not os.access(NFT, os.X_OK):
+        fail("nftables 安装后仍不可用。")
+    ensure_backend()
+    migrate()
+    try:
+        os.makedirs(os.path.dirname(PERSIST), mode=0o755, exist_ok=True)
+        existing = ""
+        if os.path.exists(NFTABLES_CONF):
+            with open(NFTABLES_CONF, "r", encoding="utf-8") as source:
+                existing = source.read()
+        include = 'include "/etc/nftables.d/*.nft"'
+        if include not in existing:
+            with open(NFTABLES_CONF, "a", encoding="utf-8") as target:
+                if existing and not existing.endswith("\n"):
+                    target.write("\n")
+                target.write(include + "\n")
+    except OSError as exc:
+        fail("无法配置 nftables 开机恢复：" + str(exc))
+    systemctl = "/usr/bin/systemctl"
+    if os.path.exists(systemctl):
+        result = subprocess.run([systemctl, "enable", "nftables.service"],
+                                text=True, capture_output=True)
+        if result.returncode != 0:
+            fail(result.stderr.strip() or "无法启动 nftables 服务，UFW 保持不变")
+    if os.path.isfile(UFW) and os.access(UFW, os.X_OK):
+        result = subprocess.run([UFW, "disable"], text=True, capture_output=True)
+        if result.returncode != 0 and "inactive" not in (result.stdout + result.stderr).lower():
+            fail(result.stderr.strip() or "无法停用 UFW，nftables 已保留")
+    persist_backend_env()
+
+def status():
+    if not exists("table"):
+        fail("nftables 防火墙尚未安装或未初始化")
+    print("Status: active")
+    managed_addresses = set(all_elements())
+    migrated_addresses = set()
+    result = run(["list", "chain", "inet", TABLE, CHAIN])
+    if result.returncode == 0:
+        for raw in result.stdout.splitlines():
+            body, _, comment = raw.partition("comment")
+            if MIGRATION_MARKER not in comment or " drop" not in body:
+                continue
+            fields = body.split()
+            for index, field in enumerate(fields[:-1]):
+                if field != "saddr":
+                    continue
+                address = parse_address(fields[index + 1])
+                if address is not None and "dport" not in body:
+                    migrated_addresses.add(str(address))
+                break
+    for address in sorted(managed_addresses | migrated_addresses,
+                          key=lambda value: (ipaddress.ip_address(value).version,
+                                             int(ipaddress.ip_address(value)))):
+        marker = MARKER if address in managed_addresses else MIGRATION_MARKER
+        print(f"Anywhere DENY IN {address} # {marker}")
+
+
+def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "status":
+        status()
+        return
+    if len(sys.argv) == 2 and sys.argv[1] == "migrate":
+        migrate()
+        return
+    if len(sys.argv) == 2 and sys.argv[1] == "install":
+        install()
+        return
+    if len(sys.argv) == 3 and sys.argv[1] in ("block", "unblock"):
+        change(sys.argv[1], sys.argv[2])
+        return
+    fail("usage: monitor-nftables status | migrate | install | block IP | unblock IP")
+
+
+main()

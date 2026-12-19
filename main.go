@@ -35,13 +35,15 @@ const (
 )
 
 type config struct {
-	address       string
-	username      string
-	passwordHash  [32]byte
-	secureCookie  bool
-	trustedProxy  []netip.Prefix
-	ufwHelper     string
-	dataDirectory string
+	address         string
+	username        string
+	passwordHash    [32]byte
+	secureCookie    bool
+	trustedProxy    []netip.Prefix
+	ufwHelper       string
+	firewallBackend string
+	firewallHelper  string
+	dataDirectory   string
 }
 
 type webSession struct {
@@ -111,7 +113,7 @@ func main() {
 	mux.Handle("/", ui)
 	server := &http.Server{
 		Addr: cfg.address, Handler: securityHeaders(mux), ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: 15 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 60 * time.Second,
+		ReadTimeout: 15 * time.Second, WriteTimeout: 240 * time.Second, IdleTimeout: 60 * time.Second,
 		MaxHeaderBytes: 1 << 20,
 	}
 	log.Printf("服务器监控已启动，监听地址 %s", cfg.address)
@@ -122,11 +124,23 @@ func main() {
 
 func loadConfig() (config, error) {
 	c := config{
-		address:       env("MONITOR_ADDR", "127.0.0.1:28081"),
-		username:      env("MONITOR_USER", "admin"),
-		secureCookie:  envBool("MONITOR_COOKIE_SECURE", true),
-		ufwHelper:     env("MONITOR_UFW_HELPER", "/usr/local/sbin/monitor-ufw"),
-		dataDirectory: env("MONITOR_DATA_DIR", "/var/lib/server-monitor"),
+		address:         env("MONITOR_ADDR", "127.0.0.1:28081"),
+		username:        env("MONITOR_USER", "admin"),
+		secureCookie:    envBool("MONITOR_COOKIE_SECURE", true),
+		ufwHelper:       env("MONITOR_UFW_HELPER", "/usr/local/sbin/monitor-ufw"),
+		firewallBackend: strings.ToLower(env("MONITOR_FIREWALL_BACKEND", "nftables")),
+		firewallHelper:  env("MONITOR_FIREWALL_HELPER", ""),
+		dataDirectory:   env("MONITOR_DATA_DIR", "/var/lib/server-monitor"),
+	}
+	if c.firewallBackend != "ufw" && c.firewallBackend != "nftables" {
+		return c, errors.New("MONITOR_FIREWALL_BACKEND 只能是 ufw 或 nftables")
+	}
+	if c.firewallHelper == "" {
+		if c.firewallBackend == "nftables" {
+			c.firewallHelper = "/usr/local/sbin/monitor-nftables"
+		} else {
+			c.firewallHelper = c.ufwHelper
+		}
 	}
 	password := os.Getenv("MONITOR_PASSWORD")
 	if len(password) < 16 {
@@ -251,6 +265,10 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/firewall" && r.Method == http.MethodPost:
 		a.changeFirewall(w, r)
+	case r.URL.Path == "/api/firewall/backend" && r.Method == http.MethodGet:
+		a.firewallBackendStatus(w, r)
+	case r.URL.Path == "/api/firewall/install" && r.Method == http.MethodPost:
+		a.installFirewallBackend(w, r)
 	case r.URL.Path == "/api/auto-block" && r.Method == http.MethodPost:
 		a.changeAutoBlock(w, r)
 	case r.URL.Path == "/api/whitelist" && (r.Method == http.MethodPost || r.Method == http.MethodDelete):
@@ -526,7 +544,7 @@ func (a *app) changeAutoBlock(w http.ResponseWriter, r *http.Request) {
 	}[body.Enabled]})
 }
 
-// Keep one pending check when many sshd lines arrive during a UFW operation.
+// Keep one pending check when many sshd lines arrive during a firewall operation.
 func (a *app) scheduleAutoCheck() {
 	select {
 	case a.autoWake <- struct{}{}:
@@ -583,7 +601,7 @@ func (a *app) runAutoBlockCheck() {
 	}
 	clients := a.activeClientIPsLocked()
 	a.autoCheck = time.Now()
-	a.autoMessage = "后台正在检查 SSH 登录记录和 UFW 状态。"
+	a.autoMessage = "后台正在检查 SSH 登录记录和防火墙状态。"
 	a.autoError = ""
 	a.mu.Unlock()
 	finish := func(message, failure string) {
@@ -615,16 +633,16 @@ func (a *app) runAutoBlockCheck() {
 	if !state.Active {
 		message := state.Notice
 		if message == "" {
-			message = "UFW 当前不可用。"
+			message = "防火墙当前不可用。"
 		}
-		finish("UFW 未就绪，尚未执行自动封禁。", message)
+		finish("防火墙未就绪，尚未执行自动封禁。", message)
 		return
 	}
 	if state.ServerIP == "" {
 		finish("无法确认服务器地址，已跳过自动封禁。", "服务器当前没有可用的非回环 IP 地址。")
 		return
 	}
-	// Avoid querying UFW again for each address that already has a rule.
+	// Avoid querying the firewall again for each address that already has a rule.
 	skip := make(map[string]bool, len(state.ProtectedIPs)+len(state.Rules))
 	for _, ip := range state.ProtectedIPs {
 		skip[ip] = true
