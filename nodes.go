@@ -128,6 +128,10 @@ type nodeUpdateStatus struct {
 }
 
 func (a *app) serveNodeRequest(w http.ResponseWriter, r *http.Request, resource string) {
+	if resource == "service-logs" {
+		writeError(w, http.StatusNotFound, "该节点接口不可用。")
+		return
+	}
 	if r.Method != http.MethodGet && (r.Method != http.MethodPost || !nodeActionAllowed(resource)) {
 		writeError(w, http.StatusMethodNotAllowed, "节点不支持此操作。")
 		return
