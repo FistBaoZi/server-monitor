@@ -105,6 +105,8 @@ sudo journalctl -u nftables.service -n 100 --no-pager
 
 检查到新构建后，可从页面启动更新。系统辅助程序会再次读取公开 Release，核对 GitHub 提供的附件 SHA-256 和服务器 CPU 架构，再替换程序并重启服务。启动健康检查失败时会尝试恢复上一份程序。更新过程使用安装器配置的受限 sudo 规则。
 
+面板在线更新只更新 Go 程序。需要同步 nftables 辅助程序或 systemd 服务配置时，请在每台服务器运行部署更新脚本：`curl -fsSL https://raw.githubusercontent.com/FistBaoZi/server-monitor/main/deploy/update.sh | sudo bash`。该脚本会创建 nftables 规则目录并重启服务，使 systemd 的可写目录配置生效。
+
 检查更新或安装失败时，可查看 `sudo journalctl -u server-monitor-updater.service -n 100 --no-pager` 获取系统更新任务日志。
 
 ## 从 Windows 工作站生成 Linux 程序

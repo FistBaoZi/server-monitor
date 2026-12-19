@@ -281,11 +281,14 @@
     const backendLabel = backend === 'ufw' ? 'UFW' : backend === 'nftables' ? 'nftables' : '未配置'
     const nftablesInstalled = !!state.firewallBackend?.nftablesInstalled
     const nftablesHelperInstalled = !!state.firewallBackend?.nftablesHelperInstalled
-    const migrationPending = !!data.migrationPending
-    const needsMigration = !remote() && (!(active && backend === 'nftables') || migrationPending)
+    const migrationPending = !!data.migrationPending || !!data.ufwActive
+    const migrationUnverified = backend === 'nftables' && !data.migrationKnown
+    const needsMigration = !remote() && (!(active && backend === 'nftables') || migrationPending || migrationUnverified)
     const canMigrate = nftablesInstalled && nftablesHelperInstalled
     const backendStatus = active && migrationPending
       ? 'nftables 已启用，UFW 规则待迁移'
+      : active && migrationUnverified
+        ? 'nftables 已启用，迁移状态未确认'
       : active
         ? `${backendLabel} 已启用`
       : backend === 'nftables' && !nftablesInstalled
@@ -295,7 +298,7 @@
           : `${backendLabel} 不可用`
     const rows = rules.map(rule => `<tr><td class="mono">${esc(rule.source)}</td><td>${rule.managed ? '<span class="tag invalid">监控应用</span>' : '<span class="tag">外部规则</span>'}</td><td>${rule.shadowed ? '<span class="tag invalid">可能被放行规则覆盖</span>' : '<span class="tag success">有效</span>'}</td><td>${!remote() && rule.managed ? `<button class="inline-action" data-action="unblock" data-ip="${esc(rule.source)}">解除封禁</button>` : '只读'}</td></tr>`).join('')
     const installLabel = nftablesInstalled ? '安装 nftables 管理组件' : '安装 nftables'
-    const setupButton = needsMigration ? canMigrate
+    const setupButton = needsMigration && !migrationUnverified ? canMigrate
       ? '<button class="secondary" data-action="migrate-firewall">迁移规则并切换</button>'
       : `<button class="secondary" data-action="install-firewall" data-label="${installLabel}">${installLabel}</button>` : ''
     const setupDescription = !nftablesInstalled
@@ -304,9 +307,15 @@
         ? 'nftables 软件包已安装，管理组件缺失。先补齐管理组件，此步骤不会更改或停用现有 UFW 规则。'
         : migrationPending
           ? 'nftables 表已存在，但 UFW 规则迁移尚未完成。迁移将同步规则、启用开机恢复并停用 UFW。'
+        : migrationUnverified
+          ? '当前辅助程序没有提供迁移状态。请先通过部署更新脚本同步服务器组件，然后刷新此页面。'
         : 'nftables 已安装。迁移会复制 UFW 规则、启用 nftables，并停用 UFW。'
-    const firewallNotice = migrationPending
-      ? '检测到 UFW 仍待迁移。当前封禁操作使用 nftables，UFW 规则尚未同步。'
+    const firewallNotice = migrationUnverified
+      ? '无法确认 UFW 规则是否已迁移。请在此服务器运行 deploy/update.sh 更新辅助程序和 systemd 配置。'
+      : migrationPending && remote()
+      ? '此节点的 UFW 仍处于启用状态。请登录该节点本机面板迁移规则。'
+      : migrationPending
+        ? '检测到 UFW 仍待迁移。当前封禁操作使用 nftables，UFW 规则尚未同步。'
       : !remote() && !nftablesInstalled && !nftablesHelperInstalled
       ? 'nftables 软件包和管理组件尚未安装，现有 UFW 规则保持不变。'
       : !remote() && !nftablesHelperInstalled
@@ -316,7 +325,7 @@
           : data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`
     document.querySelector('#page-content').innerHTML = pageHead('防火墙管理', remote() ? '查看远程节点的入站封禁和规则顺序。' : '管理 nftables 集合中的单 IP 封禁，支持从 UFW 迁移现有规则。') +
       `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>${esc(backendStatus)}</b><small>${esc(firewallNotice)}</small></div><span class="rule-count">${rules.length} 条封禁地址</span></div>
-      ${needsMigration ? `<section class="panel firewall-switch"><div class="panel-head"><div><h2>切换到 nftables</h2><p>${setupDescription}</p></div>${setupButton}</div><div class="panel-body"><p class="history-notice">执行迁移前，请确认当前 SSH 管理 IP 和主节点 IP 已在白名单中，并保留当前 SSH 会话。</p></div></section>` : ''}
+      ${needsMigration ? `<section class="panel firewall-switch"><div class="panel-head"><div><h2>切换到 nftables</h2><p>${setupDescription}</p></div>${setupButton}</div><div class="panel-body"><p class="history-notice">${migrationUnverified ? '部署更新会安装当前版本的 nftables 辅助程序、创建可写规则目录并重启服务。' : '执行迁移前，请确认当前 SSH 管理 IP 和主节点 IP 已在白名单中，并保留当前 SSH 会话。'}</p></div></section>` : ''}
       <section class="panel"><div class="panel-head"><div><h2>单 IP 入站封禁</h2><p>封禁会拒绝目标 IP 访问所有端口和协议，操作前请核对地址。</p></div><button class="secondary" data-action="refresh">${icon('refresh')}刷新</button></div><div class="panel-body">
       ${managementHint() ? `<p class="history-notice">${managementHint()}</p>` : `<form class="manual-ban" id="ban-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" ${active ? '' : 'disabled'}><button class="danger-button" type="submit" ${active ? '' : 'disabled'}>添加封禁</button></form>`}
       ${active ? '' : `<p class="history-notice">${esc(needsMigration ? setupDescription : data.notice || `${backendLabel} 未处于启用状态，写入操作已停用。`)}</p>`}

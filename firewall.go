@@ -37,6 +37,8 @@ type FirewallState struct {
 	Backend          string         `json:"backend"`
 	Active           bool           `json:"active"`
 	MigrationPending bool           `json:"migrationPending"`
+	MigrationKnown   bool           `json:"migrationKnown"`
+	UFWActive        bool           `json:"ufwActive"`
 	Notice           string         `json:"notice"`
 	ClientIP         string         `json:"clientIP"`
 	ServerIP         string         `json:"serverIP"`
@@ -316,7 +318,13 @@ func (a *app) firewallStatusFor(clientIP netip.Addr, additionalClients []netip.A
 		return state
 	}
 	state.Lines = strings.Split(output, "\n")
-	state.MigrationPending = state.Backend == "nftables" && slices.Contains(state.Lines, "Migration: pending")
+	if state.Backend == "nftables" {
+		state.UFWActive = slices.Contains(state.Lines, "UFW: active")
+		state.MigrationKnown = state.UFWActive ||
+			slices.Contains(state.Lines, "Migration: pending") ||
+			slices.Contains(state.Lines, "Migration: complete")
+		state.MigrationPending = state.UFWActive || slices.Contains(state.Lines, "Migration: pending")
+	}
 	if len(state.Lines) == 0 || !strings.HasPrefix(strings.TrimSpace(state.Lines[0]), "Status:") {
 		state.Notice = "无法识别 " + state.Backend + " 状态。"
 		return state

@@ -42,6 +42,7 @@ install -o root -g root -m 0755 "$BIN" /usr/local/bin/server-monitor
 install -o root -g root -m 0755 "$BIN" /usr/local/sbin/server-monitor-update
 install -o root -g root -m 0755 "$ROOT/deploy/monitor-ufw" /usr/local/sbin/monitor-ufw
 install -o root -g root -m 0755 "$ROOT/deploy/monitor-nftables" /usr/local/sbin/monitor-nftables
+install -d -o root -g root -m 0755 /etc/nftables.d
 
 install -o root -g root -m 0440 "$ROOT/deploy/server-monitor.sudoers" /etc/sudoers.d/server-monitor
 install -o root -g root -m 0644 "$ROOT/deploy/server-monitor.service" /etc/systemd/system/server-monitor.service
