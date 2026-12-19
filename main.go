@@ -32,9 +32,6 @@ var webFiles embed.FS
 //go:embed deploy/monitor-nftables
 var nftablesHelper []byte
 
-//go:embed deploy/server-monitor.sudoers
-var firewallSudoers []byte
-
 const (
 	sessionCookie = "server_monitor_session"
 	sessionTTL    = 12 * time.Hour

@@ -18,6 +18,12 @@ import (
 const ufwMarker = "monitor-web-block"
 const nftablesHelperPath = "/usr/local/sbin/monitor-nftables"
 const firewallBootstrapMarker = "/var/lib/server-monitor/firewall-bootstrap-request"
+const firewallSudoersPath = "/etc/sudoers.d/server-monitor-firewall"
+
+var firewallSudoers = []byte(`server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/monitor-nftables status, /usr/local/sbin/monitor-nftables migrate, /usr/local/sbin/monitor-nftables block *, /usr/local/sbin/monitor-nftables unblock *
+server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/monitor-nftables install
+server-monitor ALL=(root) NOPASSWD: /usr/local/sbin/server-monitor-update --firewall-helper install-helper
+`)
 
 type FirewallRule struct {
 	Source   string `json:"source"`
@@ -39,14 +45,16 @@ type FirewallState struct {
 
 func (a *app) firewallBackendStatus(w http.ResponseWriter, r *http.Request) {
 	state := a.firewallStatus(r)
-	_, helperErr := os.Stat("/usr/local/sbin/monitor-nftables")
-	_, nftErr := os.Stat("/usr/sbin/nft")
+	helperInfo, helperErr := os.Stat(nftablesHelperPath)
+	nftInfo, nftErr := os.Stat("/usr/sbin/nft")
+	helperInstalled := helperErr == nil && helperInfo.Mode().IsRegular() && helperInfo.Mode().Perm()&0111 != 0
+	nftInstalled := nftErr == nil && nftInfo.Mode().IsRegular() && nftInfo.Mode().Perm()&0111 != 0
 	writeJSON(w, http.StatusOK, map[string]any{
 		"backend":                 state.Backend,
 		"backendName":             state.Backend,
 		"installed":               state.Active,
-		"nftablesInstalled":       nftErr == nil,
-		"nftablesHelperInstalled": helperErr == nil,
+		"nftablesInstalled":       nftInstalled,
+		"nftablesHelperInstalled": helperInstalled,
 		"state":                   state,
 	})
 }
@@ -124,6 +132,17 @@ func (a *app) migrateFirewallBackend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) ensureNFTablesHelper() error {
+	if info, err := os.Stat(nftablesHelperPath); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+		if os.Geteuid() == 0 {
+			return nil
+		}
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, policyErr := runOutput(checkCtx, 2*time.Second, "sudo", "-n", "-l", nftablesHelperPath, "install")
+		checkCancel()
+		if policyErr == nil {
+			return nil
+		}
+	}
 	command := "sudo"
 	args := []string{"-n", updateHelperPath, "--firewall-helper", "install-helper"}
 	if os.Geteuid() == 0 {
@@ -150,7 +169,7 @@ func (a *app) ensureNFTablesHelper() error {
 		return errors.New("当前 sudoers 不允许安装防火墙组件，请先通过最新部署脚本更新服务器组件")
 	}
 	for attempt := 0; attempt < 80; attempt++ {
-		if info, statErr := os.Stat(nftablesHelperPath); statErr == nil && !info.IsDir() {
+		if info, statErr := os.Stat(nftablesHelperPath); statErr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
 			checkCtx, checkCancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_, policyErr := runOutput(checkCtx, 2*time.Second, "sudo", "-n", "-l", nftablesHelperPath, "install")
 			checkCancel()
@@ -195,8 +214,10 @@ func installBundledFirewallSupport() error {
 	if err := writeRootFileAtomically(nftablesHelperPath, nftablesHelper, 0755); err != nil {
 		return errors.New("无法安装 nftables 辅助程序")
 	}
-	sudoersPath := "/etc/sudoers.d/server-monitor"
-	temporary, err := os.CreateTemp(filepath.Dir(sudoersPath), ".server-monitor-sudoers-*.new")
+	if err := os.MkdirAll(filepath.Dir(firewallSudoersPath), 0755); err != nil {
+		return errors.New("无法创建防火墙 sudoers 目录")
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(firewallSudoersPath), ".server-monitor-firewall-*.new")
 	if err != nil {
 		return errors.New("无法创建防火墙 sudoers 规则")
 	}
@@ -217,7 +238,7 @@ func installBundledFirewallSupport() error {
 	if output, err := validator.CombinedOutput(); err != nil {
 		return fmt.Errorf("防火墙 sudoers 规则校验失败：%s", strings.TrimSpace(string(output)))
 	}
-	if err := os.Rename(name, sudoersPath); err != nil {
+	if err := os.Rename(name, firewallSudoersPath); err != nil {
 		return errors.New("无法启用防火墙 sudoers 规则")
 	}
 	if err := os.Remove(firewallBootstrapMarker); err != nil && !errors.Is(err, os.ErrNotExist) {

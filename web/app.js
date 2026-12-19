@@ -270,17 +270,39 @@
     const backend = data.backendName || data.backend || state.firewallBackend?.backendName || state.firewallBackend?.backend || 'unknown'
     const backendLabel = backend === 'ufw' ? 'UFW' : backend === 'nftables' ? 'nftables' : '未配置'
     const nftablesInstalled = !!state.firewallBackend?.nftablesInstalled
+    const nftablesHelperInstalled = !!state.firewallBackend?.nftablesHelperInstalled
     const needsMigration = !remote() && !(active && backend === 'nftables')
+    const canMigrate = nftablesInstalled && nftablesHelperInstalled
+    const backendStatus = active
+      ? `${backendLabel} 已启用`
+      : backend === 'nftables' && !nftablesInstalled
+        ? 'nftables 未安装'
+        : backend === 'nftables' && !nftablesHelperInstalled
+          ? 'nftables 管理组件未安装'
+          : `${backendLabel} 不可用`
     const rows = rules.map(rule => `<tr><td class="mono">${esc(rule.source)}</td><td>${rule.managed ? '<span class="tag invalid">监控应用</span>' : '<span class="tag">外部规则</span>'}</td><td>${rule.shadowed ? '<span class="tag invalid">可能被放行规则覆盖</span>' : '<span class="tag success">有效</span>'}</td><td>${!remote() && rule.managed ? `<button class="inline-action" data-action="unblock" data-ip="${esc(rule.source)}">解除封禁</button>` : '只读'}</td></tr>`).join('')
-    const setupButton = needsMigration ? nftablesInstalled
+    const installLabel = nftablesInstalled ? '安装 nftables 管理组件' : '安装 nftables'
+    const setupButton = needsMigration ? canMigrate
       ? '<button class="secondary" data-action="migrate-firewall">迁移规则并切换</button>'
-      : '<button class="secondary" data-action="install-firewall">安装 nftables</button>' : ''
+      : `<button class="secondary" data-action="install-firewall" data-label="${installLabel}">${installLabel}</button>` : ''
+    const setupDescription = !nftablesInstalled
+      ? '先补齐管理组件并安装 nftables 软件包。此步骤不会更改或停用现有 UFW 规则。'
+      : !nftablesHelperInstalled
+        ? 'nftables 软件包已安装，管理组件缺失。先补齐管理组件，此步骤不会更改或停用现有 UFW 规则。'
+        : 'nftables 已安装。迁移会复制 UFW 规则、启用 nftables，并停用 UFW。'
+    const firewallNotice = !remote() && !nftablesInstalled && !nftablesHelperInstalled
+      ? 'nftables 软件包和管理组件尚未安装，现有 UFW 规则保持不变。'
+      : !remote() && !nftablesHelperInstalled
+        ? 'nftables 管理组件缺失，请先点击下方按钮补齐。'
+        : !remote() && !nftablesInstalled
+          ? 'nftables 软件包未安装，现有 UFW 规则保持不变。'
+          : data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`
     document.querySelector('#page-content').innerHTML = pageHead('防火墙管理', remote() ? '查看远程节点的入站封禁和规则顺序。' : '管理 nftables 集合中的单 IP 封禁，支持从 UFW 迁移现有规则。') +
-      `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>${esc(backendLabel)} ${active ? '已启用' : '不可用'}</b><small>${esc(data.notice || `当前访问来源 ${data.clientIP || '未知'} · 本机地址 ${data.serverIP || '未知'}`)}</small></div><span class="rule-count">${rules.length} 条封禁地址</span></div>
-      ${needsMigration ? `<section class="panel firewall-switch"><div class="panel-head"><div><h2>切换到 nftables</h2><p>${nftablesInstalled ? 'nftables 已安装。迁移会复制 UFW 规则、启用 nftables，并停用 UFW。' : '先安装 nftables 软件包。此步骤不会更改或停用现有 UFW 规则。'}</p></div>${setupButton}</div><div class="panel-body"><p class="history-notice">执行迁移前，请确认当前 SSH 管理 IP 和主节点 IP 已在白名单中，并保留当前 SSH 会话。</p></div></section>` : ''}
+      `<div class="firewall-banner ${active ? '' : 'off'}"><span class="firewall-symbol">${icon('firewall')}</span><div class="firewall-copy"><b>${esc(backendStatus)}</b><small>${esc(firewallNotice)}</small></div><span class="rule-count">${rules.length} 条封禁地址</span></div>
+      ${needsMigration ? `<section class="panel firewall-switch"><div class="panel-head"><div><h2>切换到 nftables</h2><p>${setupDescription}</p></div>${setupButton}</div><div class="panel-body"><p class="history-notice">执行迁移前，请确认当前 SSH 管理 IP 和主节点 IP 已在白名单中，并保留当前 SSH 会话。</p></div></section>` : ''}
       <section class="panel"><div class="panel-head"><div><h2>单 IP 入站封禁</h2><p>封禁会拒绝目标 IP 访问所有端口和协议，操作前请核对地址。</p></div><button class="secondary" data-action="refresh">${icon('refresh')}刷新</button></div><div class="panel-body">
       ${managementHint() ? `<p class="history-notice">${managementHint()}</p>` : `<form class="manual-ban" id="ban-form"><input class="ip-input" name="ip" placeholder="IPv4 或 IPv6 地址" autocomplete="off" spellcheck="false" ${active ? '' : 'disabled'}><button class="danger-button" type="submit" ${active ? '' : 'disabled'}>添加封禁</button></form>`}
-      ${active ? '' : `<p class="history-notice">${esc(data.notice || `${backendLabel} 未处于启用状态，写入操作已停用。`)}</p>`}
+      ${active ? '' : `<p class="history-notice">${esc(needsMigration ? setupDescription : data.notice || `${backendLabel} 未处于启用状态，写入操作已停用。`)}</p>`}
       <div class="table-wrap"><table class="data-table"><thead><tr><th>来源 IP</th><th>规则来源</th><th>规则状态</th><th>操作</th></tr></thead><tbody>${rows || '<tr><td class="table-empty" colspan="4">未发现单 IP 全端口封禁规则。</td></tr>'}</tbody></table></div>
       <details class="history-section" style="margin-top:15px"><summary>${esc(backendLabel)} 规则原文<small>${data.lines?.length || 0} 行</small></summary><pre>${esc((data.lines || []).join('\n') || '暂无规则输出')}</pre></details>
       </div></section>`
@@ -682,7 +704,7 @@
       if (err.name !== 'AbortError' && state.csrf) toast(err.message, true)
     } finally {
       state.firewallInstalling = false
-      if (button?.isConnected) { button.disabled = false; button.textContent = '安装 nftables' }
+      if (button?.isConnected) { button.disabled = false; button.textContent = button.dataset.label || '安装 nftables' }
     }
   }
   async function migrateFirewallBackend(button) {
@@ -745,7 +767,12 @@
       })
     }
     if (action === 'auto-block') void changeAutoBlock()
-    if (action === 'install-firewall') confirmAction('安装 nftables？', '此步骤只安装 nftables 软件包，不会更改现有 UFW 规则。安装完成后可在本页面单独迁移规则。', '安装 nftables', () => installFirewallPackage(actionNode))
+    if (action === 'install-firewall') {
+      const installingHelper = state.firewallBackend?.nftablesInstalled
+      confirmAction(installingHelper ? '安装 nftables 管理组件？' : '安装 nftables？', installingHelper
+        ? '此步骤补齐 nftables 管理组件，不会更改或停用现有 UFW 规则。'
+        : '此步骤准备 nftables 管理组件并安装软件包，不会更改或停用现有 UFW 规则。', actionNode.dataset.label || '开始安装', () => installFirewallPackage(actionNode))
+    }
     if (action === 'migrate-firewall') confirmAction('迁移规则并切换到 nftables？', '系统会将 UFW 规则迁移到 nftables，启用 nftables 并停用 UFW。请确认当前 SSH 管理 IP 和主节点 IP 已加入白名单，并保留当前 SSH 会话。', '迁移并切换', () => migrateFirewallBackend(actionNode))
     if (action === 'check-update' && !batch) void checkForUpdate()
     if (action === 'install-update' && !batch) confirmAction('安装最新构建？', '监控服务会短暂重启，更新期间页面连接可能中断。', '开始更新', () => installUpdate(actionNode.dataset.build))
