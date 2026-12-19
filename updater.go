@@ -395,6 +395,12 @@ func runUpdateHelper(args []string) error {
 }
 
 func installLatestUpdate() error {
+	if request, err := os.ReadFile(firewallBootstrapMarker); err == nil {
+		if string(request) == "install-helper\n" {
+			return installBundledFirewallSupport()
+		}
+		_ = os.Remove(firewallBootstrapMarker)
+	}
 	state, asset, err := latestRelease(context.Background(), appBuild)
 	if err != nil {
 		return err

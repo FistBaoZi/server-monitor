@@ -29,6 +29,12 @@ import (
 //go:embed web/*
 var webFiles embed.FS
 
+//go:embed deploy/monitor-nftables
+var nftablesHelper []byte
+
+//go:embed deploy/server-monitor.sudoers
+var firewallSudoers []byte
+
 const (
 	sessionCookie = "server_monitor_session"
 	sessionTTL    = 12 * time.Hour
@@ -80,6 +86,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--update-helper" {
 		if err := runUpdateHelper(os.Args[2:]); err != nil {
 			log.Printf("服务器监控在线更新失败：%v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--firewall-helper" {
+		if err := runFirewallBootstrap(os.Args[2:]); err != nil {
+			log.Printf("防火墙辅助程序安装失败：%v", err)
 			os.Exit(1)
 		}
 		return
@@ -268,7 +281,9 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/firewall/backend" && r.Method == http.MethodGet:
 		a.firewallBackendStatus(w, r)
 	case r.URL.Path == "/api/firewall/install" && r.Method == http.MethodPost:
-		a.installFirewallBackend(w, r)
+		a.installFirewallPackage(w, r)
+	case r.URL.Path == "/api/firewall/migrate" && r.Method == http.MethodPost:
+		a.migrateFirewallBackend(w, r)
 	case r.URL.Path == "/api/auto-block" && r.Method == http.MethodPost:
 		a.changeAutoBlock(w, r)
 	case r.URL.Path == "/api/whitelist" && (r.Method == http.MethodPost || r.Method == http.MethodDelete):

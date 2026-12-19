@@ -208,7 +208,40 @@ def change(mode, raw):
 
 
 def migrate():
-    """Copy UFW IP rules before UFW is disabled by the installer.
+    """Migrate UFW, activate nftables persistence, and then disable UFW."""
+    migrate_rules()
+    try:
+        os.makedirs(os.path.dirname(PERSIST), mode=0o755, exist_ok=True)
+        existing = ""
+        if os.path.exists(NFTABLES_CONF):
+            with open(NFTABLES_CONF, "r", encoding="utf-8") as source:
+                existing = source.read()
+        include = 'include "/etc/nftables.d/*.nft"'
+        if include not in existing:
+            with open(NFTABLES_CONF, "a", encoding="utf-8") as target:
+                if existing and not existing.endswith("\n"):
+                    target.write("\n")
+                target.write(include + "\n")
+    except OSError as exc:
+        fail("无法配置 nftables 开机恢复：" + str(exc))
+    systemctl = "/usr/bin/systemctl"
+    systemd_run = "/usr/bin/systemd-run"
+    if os.path.exists(systemctl):
+        command = [systemctl, "enable", "nftables.service"]
+        if os.path.exists(systemd_run) and os.path.isdir("/run/systemd/system"):
+            command = [systemd_run, "--quiet", "--wait", "--collect", "--pipe", *command]
+        result = subprocess.run(command, text=True, capture_output=True)
+        if result.returncode != 0:
+            fail(result.stderr.strip() or "无法启用 nftables 开机服务，UFW 保持不变")
+    if os.path.isfile(UFW) and os.access(UFW, os.X_OK):
+        result = subprocess.run([UFW, "disable"], text=True, capture_output=True)
+        if result.returncode != 0 and "inactive" not in (result.stdout + result.stderr).lower():
+            fail(result.stderr.strip() or "无法停用 UFW，nftables 规则已保留")
+    persist_backend_env()
+
+
+def migrate_rules():
+    """Copy UFW rules into the nftables table without disabling UFW.
 
     Single-address deny rules go into the set. Common ALLOW rules are
     recreated in the nftables chain. The operation is additive and idempotent.
@@ -218,10 +251,10 @@ def migrate():
         return
     try:
         result = subprocess.run([UFW, "status", "verbose"], text=True, capture_output=True)
-    except OSError:
-        return
+    except OSError as exc:
+        fail("无法读取 UFW 规则，UFW 保持不变：" + str(exc))
     if result.returncode != 0:
-        return
+        fail(result.stderr.strip() or "无法读取 UFW 规则，UFW 保持不变")
     values = set()
     denies = []
     allows = []
@@ -310,7 +343,7 @@ def migrate():
 
 
 def install():
-    """Initialize nftables, migrate UFW, then disable UFW safely."""
+    """Install only the nftables package. Migration is a separate operation."""
     if not os.path.isfile(NFT) or not os.access(NFT, os.X_OK):
         apt = "/usr/bin/apt-get"
         if not os.path.exists(apt):
@@ -323,33 +356,7 @@ def install():
             fail(result.stderr.strip() or "安装 nftables 失败。")
     if not os.path.isfile(NFT) or not os.access(NFT, os.X_OK):
         fail("nftables 安装后仍不可用。")
-    ensure_backend()
-    migrate()
-    try:
-        os.makedirs(os.path.dirname(PERSIST), mode=0o755, exist_ok=True)
-        existing = ""
-        if os.path.exists(NFTABLES_CONF):
-            with open(NFTABLES_CONF, "r", encoding="utf-8") as source:
-                existing = source.read()
-        include = 'include "/etc/nftables.d/*.nft"'
-        if include not in existing:
-            with open(NFTABLES_CONF, "a", encoding="utf-8") as target:
-                if existing and not existing.endswith("\n"):
-                    target.write("\n")
-                target.write(include + "\n")
-    except OSError as exc:
-        fail("无法配置 nftables 开机恢复：" + str(exc))
-    systemctl = "/usr/bin/systemctl"
-    if os.path.exists(systemctl):
-        result = subprocess.run([systemctl, "enable", "nftables.service"],
-                                text=True, capture_output=True)
-        if result.returncode != 0:
-            fail(result.stderr.strip() or "无法启动 nftables 服务，UFW 保持不变")
-    if os.path.isfile(UFW) and os.access(UFW, os.X_OK):
-        result = subprocess.run([UFW, "disable"], text=True, capture_output=True)
-        if result.returncode != 0 and "inactive" not in (result.stdout + result.stderr).lower():
-            fail(result.stderr.strip() or "无法停用 UFW，nftables 已保留")
-    persist_backend_env()
+    print("nftables 已安装。当前防火墙规则未更改，请单独执行规则迁移。")
 
 def status():
     if not exists("table"):

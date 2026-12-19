@@ -24,13 +24,13 @@ curl -fsSL https://raw.githubusercontent.com/FistBaoZi/server-monitor/main/deplo
 
 已克隆仓库时，可在项目根目录执行 `sudo bash deploy/deploy.sh` 或 `sudo bash deploy/update.sh`。两种方式都会按 CPU 架构下载本仓库 [latest Release](https://github.com/FistBaoZi/server-monitor/releases/tag/latest) 的预编译包，校验 SHA-256 和程序架构，无需 GitHub 令牌或 Go 环境。刚推送的改动需要等 GitHub Actions 发布完成后才能安装。
 
-脚本通过 APT 补齐缺少的依赖，包括 Python 3、sudo、OpenSSL 和 nftables。脚本会将现有 UFW 规则迁移到 nftables，成功后停用 UFW。首次部署后请保存终端显示的管理员密码，默认监听 `127.0.0.1:28081`。
+脚本通过 APT 补齐缺少的依赖，包括 Python 3、sudo 和 OpenSSL。部署完成后在「防火墙管理」中先安装 nftables，再单独确认并迁移现有 UFW 规则。首次部署后请保存终端显示的管理员密码，默认监听 `127.0.0.1:28081`。
 
 更新会保留 `/etc/server-monitor.env`、密码和数据目录，覆盖程序、辅助程序、sudoers 规则和 systemd 服务文件，并重启服务。安装失败或重启后服务未运行时，脚本会尝试还原这五个文件。更新脚本发现安装不完整时会退出。
 
 ### 手动部署
 
-在 Linux 服务器安装 Go 1.26.2 或更新版本、sudo、Python 3、systemd 和 nftables。将本目录复制到服务器后运行：
+在 Linux 服务器安装 Go 1.26.2 或更新版本、sudo、Python 3 和 systemd。将本目录复制到服务器后运行：
 
 ```sh
 cd server-monitor
@@ -136,6 +136,6 @@ MONITOR_PASSWORD='请使用至少16位的本地测试密码' MONITOR_COOKIE_SECU
 
 ### 防火墙后端
 
-nftables 是默认的大规模封禁后端。系统会为 IPv4 和 IPv6 使用集合规则，新增和解除 IP 不会为每个地址创建独立规则。通过「防火墙管理」页面可以安装 nftables、迁移本应用管理的 UFW 封禁规则并停用 UFW。迁移前请先把当前 SSH 管理 IP、主节点出口 IP 加入白名单，并保留第二个 SSH 会话。
+nftables 使用 IPv4 和 IPv6 集合管理封禁地址，新增和解除 IP 不会为每个地址创建独立规则。在「防火墙管理」页面先点击「安装 nftables」，此步骤不会更改当前 UFW 规则。确认当前 SSH 管理 IP 和主节点出口 IP 已加入白名单后，再点击「迁移规则并切换」。迁移会复制现有 UFW 规则、启用 nftables 持久化并停用 UFW。
 
 迁移会保留本应用管理的封禁地址，外部 UFW 规则不会被当作本应用规则删除。

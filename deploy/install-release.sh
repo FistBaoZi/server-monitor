@@ -2,15 +2,12 @@
 set -euo pipefail
 
 mode=${1:-deploy}
-requested_backend=${2:-${FIREWALL_BACKEND:-nftables}}
 service=server-monitor.service
 release=https://github.com/FistBaoZi/server-monitor/releases/download/latest
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 [[ $mode == deploy || $mode == update ]] || fail '用法：install-release.sh deploy|update'
-[[ $requested_backend == nftables ]] || fail '本程序只使用 nftables 防火墙后端'
-export FIREWALL_BACKEND=nftables
 (( EUID == 0 )) || fail '请使用 sudo 或 root 运行。'
 [[ -r /etc/os-release ]] || fail '需要 Ubuntu 或 Debian。'
 # shellcheck source=/dev/null
@@ -41,7 +38,6 @@ command -v curl >/dev/null || packages+=(curl)
 command -v python3 >/dev/null || packages+=(python3)
 command -v visudo >/dev/null || packages+=(sudo)
 command -v openssl >/dev/null || packages+=(openssl)
-command -v nft >/dev/null || packages+=(nftables)
 if (( ${#packages[@]} )); then
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "${packages[@]}"

@@ -3,17 +3,21 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 )
 
 const ufwMarker = "monitor-web-block"
+const nftablesHelperPath = "/usr/local/sbin/monitor-nftables"
+const firewallBootstrapMarker = "/var/lib/server-monitor/firewall-bootstrap-request"
 
 type FirewallRule struct {
 	Source   string `json:"source"`
@@ -35,54 +39,219 @@ type FirewallState struct {
 
 func (a *app) firewallBackendStatus(w http.ResponseWriter, r *http.Request) {
 	state := a.firewallStatus(r)
+	_, helperErr := os.Stat("/usr/local/sbin/monitor-nftables")
+	_, nftErr := os.Stat("/usr/sbin/nft")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"backend":     state.Backend,
-		"backendName": state.Backend,
-		"installed":   state.Active,
-		"state":       state,
+		"backend":                 state.Backend,
+		"backendName":             state.Backend,
+		"installed":               state.Active,
+		"nftablesInstalled":       nftErr == nil,
+		"nftablesHelperInstalled": helperErr == nil,
+		"state":                   state,
 	})
 }
 
-func (a *app) installFirewallBackend(w http.ResponseWriter, r *http.Request) {
+func (a *app) installFirewallPackage(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Backend string `json:"backend"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil || strings.ToLower(strings.TrimSpace(body.Backend)) != "nftables" {
-		writeError(w, http.StatusBadRequest, "只支持安装并切换到 nftables。")
+		writeError(w, http.StatusBadRequest, "只支持安装 nftables。")
 		return
 	}
 	a.firewallMu.Lock()
 	defer a.firewallMu.Unlock()
-	if a.firewallBackend() == "nftables" {
-		state := a.firewallStatus(r)
-		if state.Active {
-			writeJSON(w, http.StatusOK, map[string]any{"backend": "nftables", "backendName": "nftables", "installed": true, "state": state, "message": "nftables 已在使用中。"})
-			return
-		}
+	if err := a.ensureNFTablesHelper(); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
 	}
-	previousHelper := a.cfg.firewallHelper
-	a.cfg.firewallHelper = "/usr/local/sbin/monitor-nftables"
-	_, installErr := a.runFirewallCommand("install", "")
-	a.cfg.firewallHelper = previousHelper
+	if _, err := os.Stat("/usr/sbin/nft"); err == nil {
+		state := a.firewallStatus(r)
+		writeJSON(w, http.StatusOK, map[string]any{"backend": state.Backend, "backendName": state.Backend, "installed": true, "nftablesInstalled": true, "nftablesHelperInstalled": true, "state": state, "message": "nftables 已安装。请继续执行规则迁移。"})
+		return
+	}
+	_, installErr := a.runFirewallCommandWithHelper(nftablesHelperPath, "install", "")
 	if installErr != nil {
 		writeError(w, http.StatusServiceUnavailable, installErr.Error())
 		return
 	}
-	a.cfg.firewallBackend = "nftables"
-	a.cfg.firewallHelper = "/usr/local/sbin/monitor-nftables"
 	state := a.firewallStatus(r)
-	if !state.Active || state.Backend != "nftables" {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backend": state.Backend, "backendName": state.Backend,
+		"installed": true, "nftablesInstalled": true, "nftablesHelperInstalled": true,
+		"state": state, "message": "nftables 已安装。请核对当前管理 IP 后继续迁移规则。",
+	})
+}
+
+func (a *app) migrateFirewallBackend(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Backend string `json:"backend"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil || strings.ToLower(strings.TrimSpace(body.Backend)) != "nftables" {
+		writeError(w, http.StatusBadRequest, "只支持迁移到 nftables。")
+		return
+	}
+	a.firewallMu.Lock()
+	defer a.firewallMu.Unlock()
+	if err := a.ensureNFTablesHelper(); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if _, err := os.Stat("/usr/sbin/nft"); err != nil {
+		writeError(w, http.StatusConflict, "请先安装 nftables，再执行规则迁移。")
+		return
+	}
+	if _, err := a.runFirewallCommandWithHelper(nftablesHelperPath, "migrate", ""); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	a.cfg.firewallBackend = "nftables"
+	a.cfg.firewallHelper = nftablesHelperPath
+	state := a.firewallStatus(r)
+	if !state.Active {
 		message := state.Notice
 		if message == "" {
-			message = "nftables 安装后未能确认运行状态。"
+			message = "迁移完成后未能确认 nftables 状态。"
 		}
 		writeError(w, http.StatusServiceUnavailable, message)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"backend": "nftables", "backendName": "nftables", "installed": true,
-		"state": state, "message": "nftables 已安装，UFW 规则已迁移并停用 UFW。",
+		"nftablesInstalled": true, "nftablesHelperInstalled": true,
+		"state": state, "message": "UFW 规则已迁移，nftables 已启用，UFW 已停用。",
 	})
+}
+
+func (a *app) ensureNFTablesHelper() error {
+	command := "sudo"
+	args := []string{"-n", updateHelperPath, "--firewall-helper", "install-helper"}
+	if os.Geteuid() == 0 {
+		command = updateHelperPath
+		args = []string{"--firewall-helper", "install-helper"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	output, err := runOutput(ctx, 20*time.Second, command, args...)
+	if err == nil {
+		return nil
+	}
+	if os.Geteuid() == 0 {
+		return fmt.Errorf("无法准备 nftables 辅助程序：%s", strings.TrimSpace(output))
+	}
+	if err := os.WriteFile(firewallBootstrapMarker, []byte("install-helper\n"), 0600); err != nil {
+		return errors.New("无法请求安装 nftables 辅助程序，请通过最新部署脚本更新服务器组件")
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err = runOutput(ctx, 10*time.Second, "sudo", "-n", updateHelperPath, "--update-helper", "start")
+	if err != nil {
+		_ = os.Remove(firewallBootstrapMarker)
+		return errors.New("当前 sudoers 不允许安装防火墙组件，请先通过最新部署脚本更新服务器组件")
+	}
+	for attempt := 0; attempt < 80; attempt++ {
+		if info, statErr := os.Stat(nftablesHelperPath); statErr == nil && !info.IsDir() {
+			checkCtx, checkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, policyErr := runOutput(checkCtx, 2*time.Second, "sudo", "-n", "-l", nftablesHelperPath, "install")
+			checkCancel()
+			if policyErr == nil {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("准备 nftables 辅助程序超时，请刷新页面后重试")
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return errors.New("无法准备 nftables 辅助程序，请通过最新部署脚本更新服务器组件")
+}
+
+func runFirewallBootstrap(args []string) error {
+	if os.Geteuid() != 0 || len(args) != 1 {
+		return errors.New("防火墙辅助程序安装参数无效")
+	}
+	switch args[0] {
+	case "install-helper":
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		command := exec.CommandContext(ctx, "/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--pipe", updateHelperPath, "--firewall-helper", "write-helper")
+		output, err := command.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("无法在主机系统中安装辅助程序：%s", strings.TrimSpace(string(output)))
+		}
+		return nil
+	case "write-helper":
+		return installBundledFirewallSupport()
+	default:
+		return errors.New("防火墙辅助程序安装动作无效")
+	}
+}
+
+func installBundledFirewallSupport() error {
+	if os.Geteuid() != 0 {
+		return errors.New("安装防火墙组件需要 root 权限")
+	}
+	if err := writeRootFileAtomically(nftablesHelperPath, nftablesHelper, 0755); err != nil {
+		return errors.New("无法安装 nftables 辅助程序")
+	}
+	sudoersPath := "/etc/sudoers.d/server-monitor"
+	temporary, err := os.CreateTemp(filepath.Dir(sudoersPath), ".server-monitor-sudoers-*.new")
+	if err != nil {
+		return errors.New("无法创建防火墙 sudoers 规则")
+	}
+	name := temporary.Name()
+	defer os.Remove(name)
+	if _, err := temporary.Write(firewallSudoers); err != nil {
+		_ = temporary.Close()
+		return errors.New("无法写入防火墙 sudoers 规则")
+	}
+	if err := temporary.Chmod(0440); err != nil {
+		_ = temporary.Close()
+		return errors.New("无法设置防火墙 sudoers 权限")
+	}
+	if err := temporary.Close(); err != nil {
+		return errors.New("无法关闭防火墙 sudoers 文件")
+	}
+	validator := exec.Command("/usr/sbin/visudo", "-cf", name)
+	if output, err := validator.CombinedOutput(); err != nil {
+		return fmt.Errorf("防火墙 sudoers 规则校验失败：%s", strings.TrimSpace(string(output)))
+	}
+	if err := os.Rename(name, sudoersPath); err != nil {
+		return errors.New("无法启用防火墙 sudoers 规则")
+	}
+	if err := os.Remove(firewallBootstrapMarker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("防火墙辅助程序已安装，但无法清理安装请求")
+	}
+	return nil
+}
+
+func writeRootFileAtomically(path string, content []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".server-monitor-firewall-*.new")
+	if err != nil {
+		return err
+	}
+	name := temporary.Name()
+	defer os.Remove(name)
+	if _, err := temporary.Write(content); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Chmod(mode); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 func (a *app) firewallStatus(r *http.Request) FirewallState {
@@ -389,7 +558,10 @@ func (a *app) firewallHelperPath() string {
 }
 
 func (a *app) runFirewallCommand(action, ip string) (string, error) {
-	helper := a.firewallHelperPath()
+	return a.runFirewallCommandWithHelper(a.firewallHelperPath(), action, ip)
+}
+
+func (a *app) runFirewallCommandWithHelper(helper, action, ip string) (string, error) {
 	info, err := os.Stat(helper)
 	if err != nil || info.IsDir() {
 		return "", errors.New(a.firewallBackend() + " 辅助程序未安装。请重新运行部署脚本。")
