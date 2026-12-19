@@ -737,7 +737,10 @@
     state.firewallBatch = true
     renderLoginHistory()
     try {
-      const result = await request('/api/firewall/block-failed', { method: 'POST', body: JSON.stringify({}) })
+      const path = remote()
+        ? `/api/nodes/${encodeURIComponent(state.nodeId)}/firewall/block-failed`
+        : '/api/firewall/block-failed'
+      const result = await request(path, { method: 'POST', body: JSON.stringify({}) })
       state.firewall = result.state || state.firewall
       state.firewallBatchResult = result
       toast(result.message || '批量封禁已完成', !!result.failed?.length)
