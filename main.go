@@ -275,6 +275,8 @@ func (a *app) api(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/firewall" && r.Method == http.MethodPost:
 		a.changeFirewall(w, r)
+	case r.URL.Path == "/api/firewall/block-failed" && r.Method == http.MethodPost:
+		a.blockFailedLoginIPs(w, r)
 	case r.URL.Path == "/api/firewall/backend" && r.Method == http.MethodGet:
 		a.firewallBackendStatus(w, r)
 	case r.URL.Path == "/api/firewall/install" && r.Method == http.MethodPost:

@@ -72,6 +72,27 @@ func TestParseLoginAttemptsDeduplicatesInvalidUserPrefix(t *testing.T) {
 	}
 }
 
+func TestFailedLoginIPsAreUniqueAndExcludeSuccessfulOrInvalidSources(t *testing.T) {
+	attempts := []LoginAttempt{
+		{Source: "198.51.100.10", Result: "failed"},
+		{Source: "198.51.100.10", Result: "invalid"},
+		{Source: "198.51.100.11", Result: "accepted"},
+		{Source: "127.0.0.1", Result: "failed"},
+		{Source: "not-an-ip", Result: "failed"},
+		{Source: "2001:db8::10", Result: "invalid"},
+	}
+	want := []string{"198.51.100.10", "2001:db8::10"}
+	if got := failedLoginIPs(attempts); !slices.Equal(got, want) {
+		t.Fatalf("unexpected failed login sources: got %v, want %v", got, want)
+	}
+}
+
+func TestFailedLoginBlockIsAnAllowedManagedNodeAction(t *testing.T) {
+	if !nodeActionAllowed("firewall/block-failed") {
+		t.Fatal("managed remote nodes must allow the failed-login batch block action")
+	}
+}
+
 func TestThirdSSHFailureQualifiesPerIP(t *testing.T) {
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	lines := []string{

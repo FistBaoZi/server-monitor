@@ -33,7 +33,7 @@ type nodeUpdateResult struct {
 }
 
 func nodeActionAllowed(resource string) bool {
-	return resource == "firewall" || resource == "whitelist/sync" || resource == "update/latest"
+	return resource == "firewall" || resource == "firewall/block-failed" || resource == "whitelist/sync" || resource == "update/latest"
 }
 
 // The browser and the hub are different clients. Include the hub's protected
@@ -88,6 +88,24 @@ func (a *app) sendNodeAction(w http.ResponseWriter, r *http.Request, node savedN
 			return
 		}
 		payload, result = request, &nodeBlockResult{}
+	case "firewall/block-failed":
+		if !emptyAction(w, r) {
+			return
+		}
+		var history LoginHistory
+		if err := a.fetchNode(r.Context(), node, "login-history", nil, &history); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		protected := a.nodeProtectedIPs(r)
+		ips := failedLoginIPs(history.Attempts)
+		eligible := ips[:0]
+		for _, ip := range ips {
+			if !slices.Contains(protected, ip) {
+				eligible = append(eligible, ip)
+			}
+		}
+		payload, result = failedIPBlockRequest{IPs: eligible}, &failedIPBlockResult{}
 	case "whitelist/sync", "update/latest":
 		if !emptyAction(w, r) {
 			return
@@ -107,6 +125,9 @@ func (a *app) sendNodeAction(w http.ResponseWriter, r *http.Request, node savedN
 	}
 	status := http.StatusOK
 	if block, ok := result.(*nodeBlockResult); ok {
+		a.protectNodeFirewall(r, &block.State)
+	}
+	if block, ok := result.(*failedIPBlockResult); ok {
 		a.protectNodeFirewall(r, &block.State)
 	}
 	if update, ok := result.(*nodeUpdateResult); ok && *update.Started {
@@ -143,6 +164,8 @@ func (a *app) applyNodeAction(w http.ResponseWriter, r *http.Request, resource s
 		}
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		a.changeFirewall(w, r)
+	case "firewall/block-failed":
+		a.blockFailedIPsFromNode(w, r)
 	case "whitelist/sync":
 		a.syncWhitelist(w, r)
 	case "update/latest":
@@ -161,7 +184,7 @@ func nodeResponseError(status int, method, resource string) error {
 		case http.StatusForbidden:
 			return errors.New("系统令牌仅有只读权限，请在被管理节点开启管理权限。")
 		case http.StatusConflict:
-			if resource == "firewall" {
+			if resource == "firewall" || resource == "firewall/block-failed" {
 				return errors.New("节点拒绝拉黑，请核对受保护地址、白名单和 UFW 状态。")
 			}
 			if resource == "whitelist/sync" {

@@ -10,7 +10,7 @@
   const selectedNode = () => remote() ? state.nodes.find(n => n.id === state.nodeId) : state.local
   const resetFilters = () => Object.assign(state, { filter: '全部', query: '', suspectView: false })
   function clearData() {
-    Object.assign(state, { metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, serviceLogs: null, whitelist: [],
+    Object.assign(state, { metrics: null, boot: null, login: null, firewall: null, firewallBackend: null, firewallBatchResult: null, serviceLogs: null, whitelist: [],
       update: null, updateCheck: null, lastUpdate: '', autoBlock: false })
     resetFilters()
   }
@@ -200,6 +200,9 @@
   }
   const filters = ['全部', '成功', '失败', '无效账号']
   function attemptMatches(a, query) { return `${a.user} ${a.source}`.toLowerCase().includes(query) }
+  function failedLoginSources(attempts) {
+    return [...new Set((attempts || []).filter(a => a.result === 'failed' || a.result === 'invalid').map(a => a.source).filter(Boolean))]
+  }
   function renderLoginHistory() {
     const data = state.login
     if (!data) return renderError('无法读取 SSH 登录记录。')
@@ -223,6 +226,10 @@
       return `<button class="inline-action" data-action="block" data-ip="${esc(ip)}">拉黑</button>`
     }
     const suspects = (data.suspects || []).filter(a => a.source.toLowerCase().includes(search) || a.users?.some(u => u.toLowerCase().includes(search)))
+    const failedSources = failedLoginSources(attempts)
+    const eligibleFailedSources = failedSources.filter(ip => !blocked.has(ip) && !trustedIPs.has(ip) && !protectedIPs.has(ip))
+    const canBatchBlock = !!state.firewall?.active && (!remote() || !!state.update?.management)
+    const bulkBlockButton = `<button class="danger-button" data-action="block-failed" ${!canBatchBlock || !eligibleFailedSources.length || state.firewallBatch ? 'disabled' : ''} title="封禁最近显示的失败记录来源 IP">${state.firewallBatch ? '正在封禁…' : `一键封禁失败 IP（${eligibleFailedSources.length}）`}</button>`
     const displayRows = state.suspectView ? suspects.map(row => {
       const trusted = trustedIPs.has(row.source)
       const condition = blocked.has(row.source) ? `${firewallName} 已有拒绝规则` : trusted ? '白名单' : protectedIPs.has(row.source) ? '受保护' : row.autoEligible ? '已达到封禁条件' : '未达到封禁条件'
@@ -239,11 +246,15 @@
     const autoStatus = data.autoBlockError
       ? `<p class="auto-status error" role="alert">后台检查失败 ${data.autoBlockCheckedAt ? `· ${esc(data.autoBlockCheckedAt)}` : ''} · ${esc(data.autoBlockError)}</p>`
       : `<p class="auto-status" role="status">${data.autoBlockCheckedAt ? `最近后台检查 ${esc(data.autoBlockCheckedAt)} · ` : ''}${esc(data.autoBlockMessage || '后台自动检查，无需保持此页面打开。')}</p>`
+    const batchFailureDetails = state.firewallBatchResult?.failed?.length
+      ? `<details class="history-section"><summary>批量封禁失败 ${state.firewallBatchResult.failed.length} 个 IP</summary><div class="panel-body">${state.firewallBatchResult.failed.slice(0, 20).map(item => `<p class="auto-status error">${esc(item.ip)} · ${esc(item.error)}</p>`).join('')}</div></details>`
+      : ''
     document.querySelector('#page-content').innerHTML = pageHead('SSH 登录', '查看登录尝试和疑似来源。拉黑会拒绝该 IP 访问所选节点的所有入站端口。') +
       `<div class="switch-row">${autoControl(data.autoBlock)}<div class="switch-copy"><b>自动封禁${data.autoBlock ? '已开启' : '已关闭'}</b><small>${autoPolicy()}</small></div></div>${autoStatus}
       ${managementHint() ? `<p class="history-notice">${managementHint()}</p>` : ''}
+      ${batchFailureDetails}
       ${state.firewall?.notice ? `<p class="history-notice">${esc(state.firewall.notice)}</p>` : ''}
-      ${data.notice ? `<p class="history-notice">${esc(data.notice)}</p>` : ''}<div class="toolbar"><div class="segmented">${filters.map(name => `<button data-filter="${name}" class="${!state.suspectView && state.filter === name ? 'active' : ''}">${name}</button>`).join('')}<button data-action="suspects" class="${state.suspectView ? 'active' : ''}">${suspectLabel}</button></div><input class="search-input" type="search" aria-label="搜索用户名或 IP" placeholder="搜索账号或 IP" value="${esc(state.query)}"></div>
+      ${data.notice ? `<p class="history-notice">${esc(data.notice)}</p>` : ''}<div class="toolbar"><div class="segmented">${filters.map(name => `<button data-filter="${name}" class="${!state.suspectView && state.filter === name ? 'active' : ''}">${name}</button>`).join('')}<button data-action="suspects" class="${state.suspectView ? 'active' : ''}">${suspectLabel}</button></div><input class="search-input" type="search" aria-label="搜索用户名或 IP" placeholder="搜索账号或 IP" value="${esc(state.query)}">${bulkBlockButton}</div>
       <div class="section-title" style="margin-top:0"><small>${sourceText}${state.suspectView ? '按来源累计失败次数，10 分钟峰值仅供参考。' : '最多显示最近 200 次登录尝试。失败包括无效账号。'}</small><small>${rowCount} 条</small></div>
       <div class="table-wrap"><table class="data-table ssh-table"><thead><tr>${state.suspectView ? '<th>来源 IP</th><th>失败总数 / 10 分钟峰值</th><th>尝试账号</th><th>最近失败（北京时间）</th><th>操作</th>' : '<th>来源 IP</th><th>账号</th><th>登录时间（北京时间）</th><th>认证方式</th><th>结果</th><th>操作</th>'}</tr></thead><tbody>${displayRows || `<tr><td class="table-empty" colspan="6">${state.suspectView ? '近期没有达到标记条件的来源。' : '没有符合条件的 SSH 登录记录。'}</td></tr>`}</tbody></table></div>`
     const input = document.querySelector('.search-input')
@@ -721,6 +732,24 @@
       toast(result.message || (action === 'block' ? `已拉黑 ${ip}` : `已解除 ${ip}`))
     } catch (err) { if (err.name === 'AbortError' || !state.csrf) return; toast(err.message, true); await refreshCurrent() }
   }
+  async function blockFailedIPs() {
+    if (state.firewallBatch) return
+    state.firewallBatch = true
+    renderLoginHistory()
+    try {
+      const result = await request('/api/firewall/block-failed', { method: 'POST', body: JSON.stringify({}) })
+      state.firewall = result.state || state.firewall
+      state.firewallBatchResult = result
+      toast(result.message || '批量封禁已完成', !!result.failed?.length)
+      await loadTab(true)
+    } catch (err) {
+      if (err.name !== 'AbortError' && state.csrf) toast(err.message, true)
+      await refreshCurrent()
+    } finally {
+      state.firewallBatch = false
+      if (state.tab === 'login' && state.login) renderLoginHistory()
+    }
+  }
   async function installFirewallPackage(button) {
     if (state.firewallInstalling) return
     state.firewallInstalling = true
@@ -811,6 +840,15 @@
       const ip = actionNode.dataset.ip
       const successes = state.login?.attempts?.filter(a => a.source === ip && a.result === 'accepted').length || 0
       confirmAction('拉黑此 IP？', `${ip} 将被拒绝访问「${selectedNode()?.name || "本机"}」的全部入站端口和协议。${successes ? `近期有 ${successes} 次成功登录记录，请先确认该来源不会影响正常使用。` : ''}`, '确认拉黑', () => changeFirewall('block', ip))
+    }
+    if (action === 'block-failed' && !state.firewallBatch) {
+      const attempts = state.login?.attempts || []
+      const ips = failedLoginSources(attempts)
+      const successfulIPs = new Set(attempts.filter(a => a.result === 'accepted').map(a => a.source))
+      const successes = ips.filter(ip => successfulIPs.has(ip)).length
+      if (!ips.length) return
+      const details = `将封禁最近 ${attempts.length} 条 SSH 登录记录中的 ${ips.length} 个失败来源 IP，拒绝其访问「${selectedNode()?.name || "本机"}」的全部入站端口和协议。白名单、已封禁和受保护地址会自动跳过。${successes ? `其中 ${successes} 个来源近期也有成功登录记录，可能影响正常管理。` : ''}`
+      confirmAction('一键封禁失败 IP？', details, '封禁失败来源', () => blockFailedIPs())
     }
     if (action === 'unblock') {
       const ip = actionNode.dataset.ip
